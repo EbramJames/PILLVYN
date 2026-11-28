@@ -1,0 +1,9 @@
+blank_issues_enabled: false
+
+contact_links:
+  - name: PILLVYN Repository & Documentation
+    url: https://github.com/EbramJames/PILLVYN
+    about: Browse documentation, features, and screenshots for PILLVYN.
+  - name: Releases & Downloads
+    url: https://github.com/EbramJames/PILLVYN/releases
+    about: Download the latest release of PILLVYN.

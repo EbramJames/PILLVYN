@@ -1,0 +1,45 @@
+name: Bug Report
+description: Report a bug or crash in PILLVYN.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: "os-version"
+    attributes:
+      label: "Operating System / PILLVYN Version"
+      placeholder: "e.g., Windows 11 x64 / PILLVYN v4.0.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: "describe-the-bug"
+    attributes:
+      label: "What happened?"
+      description: "Describe the issue clearly."
+    validations:
+      required: true
+
+  - type: textarea
+    id: "reproduction"
+    attributes:
+      label: "Steps to reproduce"
+      placeholder: "1. Open PILLVYN\n2. Click ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: "expected"
+    attributes:
+      label: "Expected behavior"
+      description: "What did you expect to happen instead?"
+    validations:
+      required: false
+
+  - type: textarea
+    id: "logs"
+    attributes:
+      label: "Logs / screenshots"
+      description: "Paste any relevant error messages, logs, or attach screenshots."
+      render: text
+    validations:
+      required: false
