@@ -19,9 +19,9 @@ pub fn register_tray_autostart_sync(f: impl Fn(bool) + Send + Sync + 'static) {
     let _ = TRAY_AUTO_SYNC.set(Box::new(f));
 }
 
-const THEMES: [&str; 14] = [
-    "glass", "frost", "black", "aurora", "nebula", "crystal", "solar", "venom", "ember", "reactor",
-    "cloud", "water", "lava", "ice",
+const THEMES: [&str; 18] = [
+    "glass", "frost", "black", "aurora", "nebula", "crystal", "solar", "venom", "cyber", "sakura",
+    "emerald", "prism", "ember", "reactor", "cloud", "water", "lava", "ice",
 ];
 const FACES: [&str; 3] = ["eyes", "clock", "logo"];
 const WHISPER_MODELS: [&str; 2] = ["small-q5", "base"];
@@ -426,8 +426,8 @@ mod tests {
     #[test]
     fn validates_themes_faces_and_ranges() {
         for skin in [
-            "glass", "frost", "black", "aurora", "nebula", "crystal", "solar", "venom", "ember",
-            "reactor",
+            "glass", "frost", "black", "aurora", "nebula", "crystal", "solar", "venom", "cyber",
+            "sakura", "emerald", "prism", "ember", "reactor",
         ] {
             assert!(valid_skin(skin), "expected valid skin {skin}");
         }

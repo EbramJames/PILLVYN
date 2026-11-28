@@ -339,8 +339,8 @@ fn ai_set_key(key: String) -> bool {
     ai::set_api_key(&key)
 }
 #[tauri::command]
-fn ai_set_mic(on: bool) {
-    ai_mic::set_enabled(on);
+fn ai_set_mic(on: bool, standby: Option<bool>, meter: Option<bool>) {
+    ai_mic::set_config(on, standby.unwrap_or(true), meter.unwrap_or(false));
 }
 #[tauri::command(async)]
 fn ai_transcribe(wav_b64: String, prompt: Option<String>) -> Value {
@@ -349,6 +349,10 @@ fn ai_transcribe(wav_b64: String, prompt: Option<String>) -> Value {
 #[tauri::command(async)]
 fn ai_chat(text: String, ctx: Option<Value>) -> Value {
     ai::chat(&text, ctx.unwrap_or(Value::Null))
+}
+#[tauri::command]
+fn ai_cancel() {
+    ai::cancel_chat();
 }
 #[tauri::command]
 fn ai_clear() {
@@ -485,7 +489,7 @@ fn main() {
             settings_get, settings_set, action, open_url, ocr_done, speedo_cmd, update_check, update_install,
             notes_get, note_save, note_pin, note_fired, note_remove,
             vault_list, vault_generate, vault_save, vault_edit, fg_context, vault_copy, copy_secret, vault_reveal, vault_remove,
-            ai_status, ai_install, ai_set_key, ai_set_mic, ai_transcribe, ai_chat, ai_clear, ai_tts, debug_out
+            ai_status, ai_install, ai_set_key, ai_set_mic, ai_transcribe, ai_chat, ai_cancel, ai_clear, ai_tts, debug_out
         ])
         .setup(move |app| {
             let _ = sys::APP.set(app.handle().clone());

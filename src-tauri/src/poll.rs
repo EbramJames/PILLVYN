@@ -166,6 +166,7 @@ pub fn start() {
         let mut notifs = Notifs::new();
         let mut bt = Bluetooth::new();
         let mut watch = net::Watch::new();
+        let mut vol_mon = audio::VolMonitor::new();
         let mut last_vol = String::new();
         let mut clip_seq = clip::sequence();
         let (mut cover_sent, mut cover_last) = (-1, -1);
@@ -181,8 +182,8 @@ pub fn start() {
                 false
             }
         };
-        let volume = |force: bool, last: &mut String| {
-            if let Some((v, m)) = audio::volume() {
+        let mut volume = |force: bool, last: &mut String| {
+            if let Some((v, m)) = vol_mon.read() {
                 let level = (v * 100.0).round() / 100.0;
                 let k = format!("{level}|{m}");
                 if force || k != *last {

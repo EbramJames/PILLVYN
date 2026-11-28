@@ -14,7 +14,7 @@ window.pillvyn = {
   onCursor: on('cursor'), onHelper: on('helper'), onSettings: on('settings'), onClip: on('clip'), onDownload: on('download'),
   onShelf: on('shelf'), onShelfDragging: on('shelf-dragging'), onClips: on('clips'), onLevels: on('levels'),
   onPress: on('press'), onRelease: on('release'), onOpen: on('open'), onHotkey: on('hotkey'), onNotes: on('notes'), onVault: on('vault'), onOcr: on('ocr'), onOcrRead: on('ocr-read'), onSpeedo: on('speedo'),
-  onAiPcm: on('ai-pcm'), onAiMic: on('ai-mic'), onAiInstall: on('ai-install'), onAiStatus: on('ai-status'), onAiTool: on('ai-tool'), onAiAction: on('ai-action'), onAiStream: on('ai-stream'),
+  onAiPcm: on('ai-pcm'), onAiLevel: on('ai-level'), onAiMic: on('ai-mic'), onAiInstall: on('ai-install'), onAiStatus: on('ai-status'), onAiTool: on('ai-tool'), onAiAction: on('ai-action'), onAiStream: on('ai-stream'),
 
   setInteractive: (v) => quiet(invoke('set_interactive', { on: !!v })),
   setTyping: (v, restore) => invoke('set_typing', { on: !!v, restore: !!restore }).catch(() => ({})),
@@ -87,9 +87,14 @@ window.pillvyn = {
   aiStatus: () => invoke('ai_status').catch(() => ({})),
   aiInstall: (model) => invoke('ai_install', { model: model || null }).catch((e) => ({ ok: false, error: String(e) })),
   aiSetKey: (key) => invoke('ai_set_key', { key: String(key || '') }).catch(() => false),
-  aiSetMic: (on) => quiet(invoke('ai_set_mic', { on: !!on })),
+  aiSetMic: (on, standby, meter) => quiet(invoke('ai_set_mic', {
+    on: !!on,
+    standby: standby === undefined ? true : !!standby,
+    meter: !!meter,
+  })),
   aiTranscribe: (wavB64, prompt) => invoke('ai_transcribe', { wavB64, prompt: prompt || null }).catch((e) => ({ ok: false, error: String(e) })),
   aiChat: (text, ctx) => invoke('ai_chat', { text: String(text || ''), ctx: ctx || {} }).catch((e) => ({ ok: false, error: String(e) })),
+  aiCancel: () => quiet(invoke('ai_cancel')),
   aiClear: () => quiet(invoke('ai_clear')),
   aiTts: (text, voice, rate, volume) => invoke('ai_tts', {
     text: String(text || ''),

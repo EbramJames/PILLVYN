@@ -3,12 +3,34 @@
 use std::ffi::c_void;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::*;
 
 use crate::update::sha256_hex;
+
+/// Shared persistent WinHTTP session enabling TLS session resumption and HTTP/1.1 connection
+/// pooling across GapGPT, Whisper, and web requests (saves 200–700 ms per request).
+fn shared_session() -> Result<*mut c_void, String> {
+    static SESSION: OnceLock<usize> = OnceLock::new();
+    let ptr = *SESSION.get_or_init(|| unsafe {
+        WinHttpOpen(
+            &HSTRING::from("PILLVYN/4.1.0"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ) as usize
+    });
+    if ptr == 0 {
+        Err("WinHttpOpen failed".to_string())
+    } else {
+        Ok(ptr as *mut c_void)
+    }
+}
 
 struct WinHandle(*mut c_void);
 impl WinHandle {
@@ -82,20 +104,9 @@ pub fn request(
 ) -> Result<(u16, Vec<u8>), String> {
     let parsed = parse_url(url)?;
     unsafe {
-        let session = WinHandle::new(WinHttpOpen(
-            &HSTRING::from("PILLVYN/4.0.0"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        ))
-        .ok_or_else(|| "WinHttpOpen failed".to_string())?;
-
-        let t = timeout_ms.min(i32::MAX as u32) as i32;
-        let _ = WinHttpSetTimeouts(session.0, t.min(15_000), t.min(15_000), t, t);
-
+        let session = shared_session()?;
         let conn = WinHandle::new(WinHttpConnect(
-            session.0,
+            session,
             &HSTRING::from(parsed.host.as_str()),
             parsed.port,
             0,
@@ -117,6 +128,9 @@ pub fn request(
             flags,
         ))
         .ok_or_else(|| "WinHttpOpenRequest failed".to_string())?;
+
+        let t = timeout_ms.min(i32::MAX as u32) as i32;
+        let _ = WinHttpSetTimeouts(req.0, t.min(15_000), t.min(15_000), t, t);
 
         for (k, v) in headers {
             let line = format!("{k}: {v}\r\n");
@@ -169,29 +183,24 @@ pub fn request(
 /// Streaming HTTPS/HTTP POST for Server-Sent Events (OpenAI / GapGPT `stream: true`).
 /// Calls `on_line` for each complete UTF-8 line as chunks arrive on 2xx responses;
 /// returns `(status, err_body)` so callers can cleanly inspect non-2xx error payloads.
+/// Aborts promptly with `Err("cancelled")` when `cancel` becomes true.
 pub fn post_sse(
     url: &str,
     headers: &[(&str, &str)],
     body: &[u8],
     timeout_ms: u32,
+    cancel: Option<&AtomicBool>,
     mut on_line: impl FnMut(&str),
 ) -> Result<(u16, Vec<u8>), String> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(SeqCst));
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
     let parsed = parse_url(url)?;
     unsafe {
-        let session = WinHandle::new(WinHttpOpen(
-            &HSTRING::from("PILLVYN/4.0.0"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        ))
-        .ok_or_else(|| "WinHttpOpen failed".to_string())?;
-
-        let t = timeout_ms.min(i32::MAX as u32) as i32;
-        let _ = WinHttpSetTimeouts(session.0, t.min(15_000), t.min(15_000), t, t);
-
+        let session = shared_session()?;
         let conn = WinHandle::new(WinHttpConnect(
-            session.0,
+            session,
             &HSTRING::from(parsed.host.as_str()),
             parsed.port,
             0,
@@ -214,6 +223,9 @@ pub fn post_sse(
         ))
         .ok_or_else(|| "WinHttpOpenRequest failed".to_string())?;
 
+        let t = timeout_ms.min(i32::MAX as u32) as i32;
+        let _ = WinHttpSetTimeouts(req.0, t.min(15_000), t.min(15_000), t, t);
+
         for (k, v) in headers {
             let line = format!("{k}: {v}\r\n");
             let w = wide_no_nul(&line);
@@ -227,6 +239,9 @@ pub fn post_sse(
         };
         WinHttpSendRequest(req.0, None, ptr, len, len, 0)
             .map_err(|e| format!("WinHttpSendRequest failed: {e}"))?;
+        if is_cancelled() {
+            return Err("cancelled".into());
+        }
         WinHttpReceiveResponse(req.0, std::ptr::null_mut())
             .map_err(|e| format!("WinHttpReceiveResponse failed: {e}"))?;
 
@@ -247,11 +262,17 @@ pub fn post_sse(
         let mut line_buf = Vec::<u8>::with_capacity(4096);
         let mut buf = [0u8; 4096];
         loop {
+            if is_cancelled() {
+                return Err("cancelled".into());
+            }
             let mut avail = 0u32;
             WinHttpQueryDataAvailable(req.0, &mut avail)
                 .map_err(|e| format!("WinHttpQueryDataAvailable failed: {e}"))?;
             if avail == 0 {
                 break;
+            }
+            if is_cancelled() {
+                return Err("cancelled".into());
             }
             let to_read = (avail as usize).min(buf.len()) as u32;
             let mut read = 0u32;
@@ -276,7 +297,7 @@ pub fn post_sse(
                 }
             }
         }
-        if ok && !line_buf.is_empty() {
+        if ok && !line_buf.is_empty() && !is_cancelled() {
             while matches!(line_buf.last(), Some(b'\n' | b'\r')) {
                 line_buf.pop();
             }
@@ -301,7 +322,7 @@ pub fn download_file(
     let parsed = parse_url(url)?;
     unsafe {
         let session = WinHandle::new(WinHttpOpen(
-            &HSTRING::from("PILLVYN/4.0.0"),
+            &HSTRING::from("PILLVYN/4.1.0"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),

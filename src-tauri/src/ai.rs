@@ -11,7 +11,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,14 @@ const GAPGPT_CHAT_URL: &str = "https://api.gapgpt.ir/v1/chat/completions";
 const GAPGPT_STT_URL: &str = "https://api.gapgpt.ir/v1/audio/transcriptions";
 pub const DEFAULT_MODEL: &str = "gapgpt-gemma-26b-a4b";
 const MAX_HISTORY: usize = 24;
+
+static CHAT_GEN: AtomicU64 = AtomicU64::new(0);
+static CHAT_CANCEL: AtomicBool = AtomicBool::new(false);
+
+pub fn cancel_chat() {
+    CHAT_GEN.fetch_add(1, SeqCst);
+    CHAT_CANCEL.store(true, SeqCst);
+}
 
 // Built-in shared PILLVYN v4 GapGPT key (runtime-unmasked; overrideable via PILLVYN_GAPGPT_KEY or Settings -> AI)
 const BUILTIN_KEY_ENC: &[u8] = &[
@@ -1030,18 +1038,17 @@ fn system_prompt(client_ctx: &Value, full_access: bool) -> String {
         "System-level PowerShell/file/power tools are currently disabled by user preference; use PILLVYN Dynamic Island tools and web search."
     };
     format!(
-        "You are PILLVYN v4, an ultra-fast, deeply integrated, intelligent Dynamic Island AI voice assistant for Windows powered by GapGPT (Gemma 4 26B).\n\
+        "You are PILLVYN v4.1, an ultra-fast, deeply integrated, intelligent Dynamic Island AI voice assistant for Windows powered by GapGPT (Gemma 4 26B).\n\
          Language & Voice Style:\n\
          - Always reply in the EXACT language the user used.\n\
          - When replying in Persian (فارسی), write natural, fluent, warm everyday spoken Persian (فارسی روان، طبیعی و بدون غلط املایی). Never translate literally or sound robotic.\n\
          - When replying in English, write crisp, natural, friendly English.\n\
-         - Keep replies concise (1–3 clear sentences for voice commands; detailed only when asked for explanations or code).\n\
-         - Never clutter normal spoken replies with markdown asterisks, hashtags, or emojis so Edge Neural TTS reads them cleanly.\n\
+         - Keep replies concise (1–3 clear sentences for voice commands; detailed with clean formatting when asked for explanations or code).\n\
          - Return valid JSON if the user explicitly asks for JSON.\n\
          PILLVYN Dynamic Island Knowledge:\n\
          - Shortcuts: Ctrl+Alt+A (AI voice), Ctrl+Alt+N (Quick Note & reminder), Ctrl+Alt+T (Offline EN/FA OCR Text Grab).\n\
          - Panels you can open/close via `control_pillvyn_ui`: ai, settings (tabs: appearance, behavior, features, ai, about), notes, clips, shelf, inbox, vault, tour, timer.\n\
-         - 14 Themes (`switch_theme` / `manage_settings`): glass (Liquid Glass), frost (Frosted Pearl), black (Obsidian), aurora, nebula, crystal (Sapphire), solar (Amber Horizon), venom, ember, reactor, cloud, water, lava, ice.\n\
+         - 12 Studio Themes (`switch_theme` / `manage_settings`): glass (Liquid Glass), frost (Frosted Pearl), black (Obsidian), aurora, nebula, crystal (Sapphire), solar (Amber Horizon), venom, cyber (Cyberpunk Neon), sakura (Sakura Glass), emerald (Emerald Velvet), prism (Holo Prism) — plus classic ember, reactor, cloud, water, lava, ice.\n\
          - {access_note}\n\
          - You may call multiple tools in parallel or across steps when needed, then confirm clearly.\n\
          Live PILLVYN & Windows State: time={local_time}, date={local_date}, calendar={cal}, theme={skin}, face={face}, volume={vol}, playing=\"{media}\", timer={timer}, net={net_state}, shelf=[{}], notes={notes_count}, recent_notifs=\"{recent_notifs}\", active_window=\"{active_app}\".",
@@ -1103,6 +1110,63 @@ pub(crate) fn apply_sse_data(acc: &mut StreamAccum, data: &str) -> Option<String
     text_delta
 }
 
+fn call_gapgpt_nonstream(
+    api_key: &str,
+    model: &str,
+    messages: &[Value],
+    full_access: bool,
+    deep_reasoning: bool,
+) -> Result<StreamAccum, String> {
+    let auth = format!("Bearer {api_key}");
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let tools = ai_tools::tool_definitions(full_access);
+    let mut payload = json!({
+        "model": model,
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": "auto",
+        "stream": false,
+        "temperature": 0.3,
+    });
+    if !deep_reasoning {
+        payload["reasoning_effort"] = json!("none");
+    }
+    let body = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let (status, resp) = net_http::request("POST", GAPGPT_CHAT_URL, &headers, Some(&body), 45_000)?;
+    if !(200..300).contains(&status) {
+        let txt = String::from_utf8_lossy(&resp);
+        return Err(format!(
+            "GapGPT HTTP {status}: {}",
+            txt.chars().take(180).collect::<String>()
+        ));
+    }
+    let parsed: Value = serde_json::from_slice(&resp).map_err(|e| format!("Invalid JSON: {e}"))?;
+    let mut acc = StreamAccum {
+        model: parsed["model"].as_str().unwrap_or(model).to_string(),
+        ..Default::default()
+    };
+    let msg = &parsed["choices"][0]["message"];
+    if let Some(c) = msg["content"].as_str() {
+        acc.content = c.to_string();
+    }
+    if let Some(tcs) = msg["tool_calls"].as_array() {
+        for tc in tcs {
+            acc.tool_calls.push(StreamToolCall {
+                id: tc["id"].as_str().unwrap_or("").to_string(),
+                name: tc["function"]["name"].as_str().unwrap_or("").to_string(),
+                arguments: tc["function"]["arguments"]
+                    .as_str()
+                    .unwrap_or("{}")
+                    .to_string(),
+            });
+        }
+    }
+    Ok(acc)
+}
+
 fn call_gapgpt_stream(
     api_key: &str,
     model: &str,
@@ -1110,6 +1174,7 @@ fn call_gapgpt_stream(
     full_access: bool,
     deep_reasoning: bool,
     round: usize,
+    my_gen: u64,
 ) -> Result<StreamAccum, String> {
     let auth = format!("Bearer {api_key}");
     let headers = [
@@ -1133,6 +1198,9 @@ fn call_gapgpt_stream(
 
     let mut last_err = String::new();
     for attempt in 0..3 {
+        if CHAT_CANCEL.load(SeqCst) || CHAT_GEN.load(SeqCst) != my_gen {
+            return Err("cancelled".into());
+        }
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(650 * attempt as u64));
         }
@@ -1141,17 +1209,27 @@ fn call_gapgpt_stream(
             ..Default::default()
         };
         let mut saw_sse = false;
-        let res = net_http::post_sse(GAPGPT_CHAT_URL, &headers, &body, 45_000, |line| {
-            if let Some(data) = line.strip_prefix("data:") {
-                saw_sse = true;
-                if let Some(delta) = apply_sse_data(&mut acc, data) {
-                    sys::emit(
-                        "ai-stream",
-                        json!({ "delta": delta, "text": acc.content, "round": round }),
-                    );
+        let res = net_http::post_sse(
+            GAPGPT_CHAT_URL,
+            &headers,
+            &body,
+            45_000,
+            Some(&CHAT_CANCEL),
+            |line| {
+                if CHAT_GEN.load(SeqCst) != my_gen {
+                    return;
                 }
-            }
-        });
+                if let Some(data) = line.strip_prefix("data:") {
+                    saw_sse = true;
+                    if let Some(delta) = apply_sse_data(&mut acc, data) {
+                        sys::emit(
+                            "ai-stream",
+                            json!({ "delta": delta, "text": acc.content, "round": round, "gen": my_gen }),
+                        );
+                    }
+                }
+            },
+        );
 
         match res {
             Ok((status, _))
@@ -1159,6 +1237,21 @@ fn call_gapgpt_stream(
                     && (saw_sse || !acc.content.is_empty() || !acc.tool_calls.is_empty()) =>
             {
                 return Ok(acc);
+            }
+            Ok((status, _)) if (200..300).contains(&status) => {
+                // Edge case: proxy buffered SSE and closed empty; fall back cleanly to non-stream JSON
+                if let Ok(fallback) =
+                    call_gapgpt_nonstream(api_key, model, messages, full_access, deep_reasoning)
+                {
+                    if !fallback.content.is_empty() {
+                        sys::emit(
+                            "ai-stream",
+                            json!({ "delta": fallback.content, "text": fallback.content, "round": round, "gen": my_gen }),
+                        );
+                    }
+                    return Ok(fallback);
+                }
+                last_err = "GapGPT returned an empty stream".into();
             }
             Ok((status, err_bytes)) => {
                 let txt = String::from_utf8_lossy(&err_bytes);
@@ -1172,6 +1265,7 @@ fn call_gapgpt_stream(
                 }
                 return Err(last_err);
             }
+            Err(e) if e == "cancelled" => return Err(e),
             Err(e) => {
                 last_err = format!("GapGPT connection error: {e}");
             }
@@ -1180,7 +1274,18 @@ fn call_gapgpt_stream(
     Err(last_err)
 }
 
+/// Keeps `HISTORY` bounded without ever leaving an orphan `tool` message at index 0.
+pub(crate) fn trim_history(h: &mut Vec<Value>, max_len: usize) {
+    while h.len() > max_len {
+        h.remove(0);
+    }
+    while h.first().and_then(|m| m["role"].as_str()) == Some("tool") {
+        h.remove(0);
+    }
+}
+
 pub fn clear_history() {
+    cancel_chat();
     HISTORY.lock().unwrap().clear();
 }
 
@@ -1195,6 +1300,11 @@ pub fn chat(user_text: &str, client_ctx: Value) -> Value {
             "error": "No GapGPT API key configured. Check Settings → AI."
         });
     };
+
+    // Start a new turn generation and clear cancellation flag
+    let my_gen = CHAT_GEN.fetch_add(1, SeqCst) + 1;
+    CHAT_CANCEL.store(false, SeqCst);
+
     let model = settings::get("aiModel")
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -1203,17 +1313,17 @@ pub fn chat(user_text: &str, client_ctx: Value) -> Value {
     let full_access = settings::get("aiFullAccess") != Value::Bool(false);
     let deep_reasoning = settings::get("aiReasoning").as_str() == Some("deep");
 
+    // Snapshot history transactionally — NEVER mutate global HISTORY until this turn finishes cleanly!
     let mut conv = {
-        let mut h = HISTORY.lock().unwrap();
-        h.push(json!({ "role": "user", "content": text }));
-        while h.len() > MAX_HISTORY {
-            h.remove(0);
-        }
-        let mut msgs = Vec::with_capacity(h.len() + 1);
+        let h = HISTORY.lock().unwrap();
+        let mut msgs = Vec::with_capacity(h.len() + 2);
         msgs.push(json!({ "role": "system", "content": system_prompt(&client_ctx, full_access) }));
         msgs.extend(h.iter().cloned());
         msgs
     };
+    let user_msg = json!({ "role": "user", "content": text });
+    conv.push(user_msg.clone());
+    let mut turn_msgs: Vec<Value> = vec![user_msg];
 
     let mut tool_badges: Vec<String> = Vec::new();
     let mut final_reply = String::new();
@@ -1221,17 +1331,29 @@ pub fn chat(user_text: &str, client_ctx: Value) -> Value {
     let t0 = Instant::now();
 
     for round in 0..6 {
-        let streamed =
-            match call_gapgpt_stream(&api_key, &model, &conv, full_access, deep_reasoning, round) {
-                Ok(s) => s,
-                Err(e) => {
-                    let mut h = HISTORY.lock().unwrap();
-                    if h.last().and_then(|m| m["role"].as_str()) == Some("user") {
-                        h.pop();
-                    }
-                    return json!({ "ok": false, "error": e });
-                }
-            };
+        if CHAT_CANCEL.load(SeqCst) || CHAT_GEN.load(SeqCst) != my_gen {
+            return json!({ "ok": false, "cancelled": true, "error": "Stopped" });
+        }
+        let streamed = match call_gapgpt_stream(
+            &api_key,
+            &model,
+            &conv,
+            full_access,
+            deep_reasoning,
+            round,
+            my_gen,
+        ) {
+            Ok(s) => s,
+            Err(e) if e == "cancelled" => {
+                return json!({ "ok": false, "cancelled": true, "error": "Stopped" });
+            }
+            Err(e) => {
+                return json!({ "ok": false, "error": e });
+            }
+        };
+        if CHAT_CANCEL.load(SeqCst) || CHAT_GEN.load(SeqCst) != my_gen {
+            return json!({ "ok": false, "cancelled": true, "error": "Stopped" });
+        }
         if !streamed.model.is_empty() {
             used_model = streamed.model;
         }
@@ -1268,11 +1390,12 @@ pub fn chat(user_text: &str, client_ctx: Value) -> Value {
                 "tool_calls": tcalls_json,
             });
             conv.push(assistant_msg.clone());
-            {
-                let mut h = HISTORY.lock().unwrap();
-                h.push(assistant_msg);
-            }
+            turn_msgs.push(assistant_msg);
+
             for tc in &tcalls_json {
+                if CHAT_CANCEL.load(SeqCst) || CHAT_GEN.load(SeqCst) != my_gen {
+                    return json!({ "ok": false, "cancelled": true, "error": "Stopped" });
+                }
                 let id = tc["id"].as_str().unwrap_or("call_0");
                 let fname = tc["function"]["name"].as_str().unwrap_or("");
                 let raw_args = tc["function"]["arguments"].as_str().unwrap_or("{}");
@@ -1290,10 +1413,7 @@ pub fn chat(user_text: &str, client_ctx: Value) -> Value {
                     "content": result_json,
                 });
                 conv.push(tool_msg.clone());
-                {
-                    let mut h = HISTORY.lock().unwrap();
-                    h.push(tool_msg);
-                }
+                turn_msgs.push(tool_msg);
             }
             continue;
         }
@@ -1306,10 +1426,12 @@ pub fn chat(user_text: &str, client_ctx: Value) -> Value {
                 format!("Done: {}", tool_badges.join(" · "))
             };
         }
-        let mut h = HISTORY.lock().unwrap();
-        h.push(json!({ "role": "assistant", "content": final_reply }));
-        while h.len() > MAX_HISTORY {
-            h.remove(0);
+        turn_msgs.push(json!({ "role": "assistant", "content": final_reply }));
+        // Commit the entire turn atomically only if still the active generation
+        if !CHAT_CANCEL.load(SeqCst) && CHAT_GEN.load(SeqCst) == my_gen {
+            let mut h = HISTORY.lock().unwrap();
+            h.extend(turn_msgs);
+            trim_history(&mut h, MAX_HISTORY);
         }
         break;
     }
@@ -1550,5 +1672,19 @@ mod tests {
         assert!(text.contains("filename=\"speech.wav\""));
         assert!(text.contains("RIFF1234"));
         assert!(text.ends_with("--BOUND--\r\n"));
+    }
+
+    #[test]
+    fn trims_history_without_orphan_tool_messages() {
+        let mut h = vec![
+            json!({ "role": "user", "content": "hi" }),
+            json!({ "role": "assistant", "tool_calls": [{"id":"1"}] }),
+            json!({ "role": "tool", "tool_call_id": "1", "content": "{}" }),
+            json!({ "role": "assistant", "content": "done" }),
+            json!({ "role": "user", "content": "next" }),
+        ];
+        trim_history(&mut h, 3);
+        assert_eq!(h[0]["role"].as_str(), Some("assistant"));
+        assert_eq!(h.len(), 2);
     }
 }

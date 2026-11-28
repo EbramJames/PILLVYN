@@ -1,10 +1,9 @@
-/* PILLVYN v4.0.0 Ultra Voice AI Engine:
- * - Zero-Wait Mic Pipeline: Software AGC + RNNoise WASM + Silero VAD ONNX (with instant RMS fallback VAD!)
- * - Broadcast-Clean Audio Trimming & Peak Normalization before STT for top Persian & English accuracy
- * - Hybrid STT: Local hot whisper.cpp (Small-Q5 / Base) + instant GapGPT Cloud fallback
- * - Real-Time SSE Streaming from GapGPT (`gapgpt-gemma-26b-a4b`, fast `reasoning_effort=none`)
- * - Full Dynamic Island coordination (32 tools: Windows + Panels + Settings + Shelf + Notes + Notifications + Vault)
- * - Streaming sentence-by-sentence Microsoft Edge Neural TTS with concurrent prefetching & barge-in
+/* PILLVYN v4.1.0 Ground-Up Unified Voice & Smart AI Engine:
+ * - Off-main-thread Web Worker DSP (`ai-worker.js`): Software AGC + Xiph RNNoise WASM + ONNX Silero VAD
+ * - Rust-side zero-lag standby silence gate + 520ms pre-roll (0% idle IPC/CPU during room silence)
+ * - Real-time SSE streaming from GapGPT (`gapgpt-gemma-26b-a4b`) with instant cancellation (`aiCancel`)
+ * - Incremental, zero-rebuild DOM patching + safe rich Markdown renderer (code blocks, bold, lists, links)
+ * - Full Dynamic Island coordination (32 Windows + Island tools) & streaming sentence-by-sentence Edge Neural TTS
  */
 (() => {
 'use strict';
@@ -22,8 +21,9 @@ const state = {
   },
   install: null,          // { step, pct, done, error }
   mode: 'idle',           // 'idle' | 'standby' | 'listening' | 'transcribing' | 'thinking' | 'speaking'
-  active: false,          // whether the pill is currently displaying the AI view
+  active: false,          // whether the AI pill view is active
   micActive: false,
+  micMissing: false,
   micError: '',
   dspReady: false,
   dspLoading: false,
@@ -31,155 +31,112 @@ const state = {
   energy: 0,
   vadProb: 0,
   agcGain: 1,
-  activeTool: '',         // live tool name while Gemma 4 executes tools
-  streamingText: '',      // live SSE token buffer while Gemma 4 streams response
+  activeTool: '',         // currently running tool name
+  liveTools: [],          // [{ name, badge, status }] during an active turn
+  streamingText: '',      // live SSE token buffer
   pillText: 'Say “Hello PILLVYN” or ask anything…',
-  messages: [],           // [{ role: 'user'|'assistant'|'error', text, tools?, lang?, latencyMs?, ts }]
+  messages: [],           // [{ id, role: 'user'|'assistant'|'error', text, tools?, lang?, latencyMs?, ts }]
   audio: null,
   listenTimeout: 0,
   busy: false,
+  inSpeech: false,
+  settingsReady: false,
+  lastUserPrompt: '',
 };
 
-// ------------------------------------------------------------ DSP: AGC + RNNoise WASM + Silero VAD ONNX (+ Instant Fallback VAD)
-let rnnMod = null, rnnCtx = 0, rnnPtr = 0;
-let ortSession = null, vadState = null, vadCtx = new Float32Array(64);
-let vadInputNames = [];
-let pcm48Queue = [];
-let pcm16Queue = [];
-let vadQueue = [];
-let vadProcessing = false;
-let agcPeak = 4800; // Smoothed mic peak tracker (Int16 scale)
-let noiseFloor = 0.015; // Adaptive RMS floor for instant pure-JS fallback VAD
-let speakGen = 0;   // Cancellation token for streaming sentence-by-sentence TTS
+let msgSeq = 0;
+let turnGen = 0;
+let speakGen = 0;
+let lastMicSent = '';
+let streamRaf = 0;
+let meterRaf = 0;
+let meterEls = { mic: null, vad: null, state: null };
 
-// Utterance endpointing buffers (16 kHz mono float32)
-const PREROLL_FRAMES = 16;       // 16 * 32 ms = 512 ms pre-roll so "Hello" / "سلام" is never clipped
-const VAD_START_THRESH = 0.40;   // Responsive speech onset after RNNoise denoising
-const VAD_CONT_THRESH = 0.24;    // Smooth speech continuation through soft syllables
-const preRoll = [];
-let inSpeech = false;
-let speechChunks = [];
-let speechFrames = 0;
-let silenceFrames = 0;
+// ------------------------------------------------------------ Off-Main-Thread DSP Web Worker
+let worker = null;
+let dspInitPromise = null;
+let dspInitResolve = null;
 
-function resetVadEndpoint() {
-  inSpeech = false;
-  speechChunks = [];
-  speechFrames = 0;
-  silenceFrames = 0;
-  preRoll.length = 0;
-  if (vadState) vadState.fill(0);
-  vadCtx.fill(0);
+function ensureWorker() {
+  if (worker) return worker;
+  if (typeof Worker === 'undefined') return null;
+  try {
+    worker = new Worker('ai-worker.js');
+    worker.onmessage = (ev) => {
+      const m = ev.data || {};
+      if (m.type === 'init_done') {
+        state.dspLoading = false;
+        state.dspReady = !!m.ok;
+        state.dspError = m.ok ? '' : (m.error || 'DSP init failed');
+        if (dspInitResolve) { const r = dspInitResolve; dspInitResolve = null; r(state.dspReady); }
+        dspInitPromise = null;
+        patchAllUi();
+      } else if (m.type === 'meter') {
+        state.energy = m.energy || 0;
+        state.vadProb = m.vadProb || 0;
+        state.agcGain = m.agcGain || 1;
+        scheduleMeterPaint();
+      } else if (m.type === 'speech_start') {
+        state.inSpeech = true;
+        if (state.mode === 'listening') {
+          clearTimeout(state.listenTimeout);
+          setPillText('Hearing you…');
+          patchStatusBar();
+        }
+      } else if (m.type === 'utterance') {
+        state.inSpeech = false;
+        handleFinishedUtterance(m.wavB64, !!m.wasStandby);
+      } else if (m.type === 'error') {
+        state.dspError = m.error || 'DSP error';
+        patchSettingsCard();
+      }
+    };
+    worker.onerror = (e) => {
+      state.dspError = (e && e.message) || 'Audio worker error';
+      state.dspLoading = false;
+      if (dspInitResolve) { const r = dspInitResolve; dspInitResolve = null; r(false); }
+      dspInitPromise = null;
+      patchSettingsCard();
+    };
+  } catch (e) {
+    state.dspError = String((e && e.message) || e);
+    worker = null;
+  }
+  return worker;
 }
 
-function loadScriptOnce(src) {
-  return new Promise((resolve, reject) => {
-    if (document.querySelector(`script[src="${src}"]`)) { resolve(); return; }
-    const s = document.createElement('script');
-    s.src = src;
-    s.async = true;
-    s.onload = () => resolve();
-    s.onerror = () => reject(new Error('Failed to load ' + src));
-    document.head.appendChild(s);
-  });
+function workerSetMode(m) {
+  const w = ensureWorker();
+  if (w) w.postMessage({ type: 'mode', mode: m });
 }
-
-let dspPromise = null;
 
 function ensureDsp() {
   if (state.dspReady) return Promise.resolve(true);
-  if (dspPromise) return dspPromise;
+  if (dspInitPromise) return dspInitPromise;
   const base = state.status.assetUrl;
   if (!base || !state.status.rnnoise || !state.status.silero) return Promise.resolve(false);
+  const w = ensureWorker();
+  if (!w) return Promise.resolve(false);
 
   state.dspLoading = true;
   state.dspError = '';
-  dspPromise = (async () => {
-    try {
-      // 1. Load official Xiph RNNoise WASM
-      const rnnExport = (await import(`${base}/rnnoise.js`)).default;
-      rnnMod = await rnnExport({ locateFile: (f) => `${base}/${f}` });
-      rnnCtx = rnnMod._rnnoise_create();
-      rnnPtr = rnnMod._malloc(480 * 4);
-
-      // 2. Load ONNX Runtime Web (single-threaded SIMD WASM — zero COOP/COEP headers required)
-      await loadScriptOnce(`${base}/ort.wasm.min.js`);
-      const ort = window.ort;
-      if (!ort) throw new Error('ONNX Runtime Web did not initialize');
-      ort.env.wasm.wasmPaths = `${base}/`;
-      ort.env.wasm.numThreads = 1;
-      ort.env.wasm.proxy = false;
-
-      // 3. Load official Silero VAD ONNX model
-      ortSession = await ort.InferenceSession.create(`${base}/silero_vad.onnx`, {
-        executionProviders: ['wasm'],
-      });
-      vadInputNames = ortSession.inputNames || [];
-      vadState = new Float32Array(2 * 1 * 128);
-      vadCtx = new Float32Array(64);
-      state.dspReady = true;
-      notifyUi();
-      return true;
-    } catch (e) {
-      state.dspError = String(e && e.message || e);
-      state.dspReady = false;
-      notifyUi();
-      return false;
-    } finally {
-      state.dspLoading = false;
-      dspPromise = null;
-    }
-  })();
-  return dspPromise;
-}
-
-function b64ToInt16(b64) {
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new Int16Array(bytes.buffer);
-}
-
-function uint8ToB64(bytes) {
-  let bin = '';
-  const step = 0x8000;
-  for (let i = 0; i < bytes.length; i += step) {
-    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
-  }
-  return btoa(bin);
-}
-
-// Trim excess silence (preserving 160 ms clean padding) & peak-normalize to -2.8 dBFS (0.72)
-// so Whisper receives crisp, broadcast-level audio regardless of microphone distance.
-function prepareSpeechChunks(chunks) {
-  if (!chunks || !chunks.length) return [];
-  let first = 0, last = chunks.length - 1;
-  const rmsOf = (arr) => {
-    let s = 0;
-    for (let i = 0; i < arr.length; i++) s += arr[i] * arr[i];
-    return Math.sqrt(s / (arr.length || 1));
-  };
-  while (first < last && rmsOf(chunks[first]) < 0.012) first++;
-  while (last > first && rmsOf(chunks[last]) < 0.012) last--;
-  const pad = 5; // 5 * 32ms = 160ms padding so initial/final consonants stay intact
-  const slice = chunks.slice(Math.max(0, first - pad), Math.min(chunks.length, last + pad + 1));
-
-  let peak = 0;
-  for (const c of slice) {
-    for (let i = 0; i < c.length; i++) {
-      const a = Math.abs(c[i]);
-      if (a > peak) peak = a;
-    }
-  }
-  if (peak < 0.008) return slice;
-  const normGain = clamp(0.72 / peak, 0.8, 4.0);
-  return slice.map((c) => {
-    const out = new Float32Array(c.length);
-    for (let i = 0; i < c.length; i++) out[i] = clamp(c[i] * normGain, -0.98, 0.98);
-    return out;
+  dspInitPromise = new Promise((resolve) => {
+    dspInitResolve = resolve;
+    w.postMessage({ type: 'init', baseUrl: base });
+    setTimeout(() => {
+      if (dspInitResolve) {
+        state.dspLoading = false;
+        state.dspError = 'DSP init timed out';
+        const r = dspInitResolve; dspInitResolve = null; dspInitPromise = null;
+        r(false);
+        patchSettingsCard();
+      }
+    }, 15000);
   });
+  return dspInitPromise;
 }
 
+// Utility preserved for tests & external callers
 function encodeWav16k(chunks) {
   let total = 0;
   for (const c of chunks) total += c.length;
@@ -200,207 +157,197 @@ function encodeWav16k(chunks) {
       pos += 2;
     }
   }
-  return uint8ToB64(new Uint8Array(buf));
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
 }
 
-function updateLiveMeters() {
-  const micFill = $('#ai-mic-meter-fill');
-  if (micFill) micFill.style.width = Math.round(clamp(state.energy * 100, 0, 100)) + '%';
-  const vadFill = $('#ai-vad-meter-fill');
-  if (vadFill) {
-    const pct = Math.round(clamp(state.vadProb * 100, 0, 100));
-    vadFill.style.width = pct + '%';
-    vadFill.classList.toggle('hot', state.vadProb >= VAD_START_THRESH);
-  }
-  const stEl = $('#ai-meter-state');
-  if (stEl) {
-    stEl.textContent = !state.micActive
-      ? 'Mic idle'
-      : state.vadProb >= VAD_START_THRESH
-        ? `Speech (${Math.round(state.vadProb * 100)}%)`
-        : state.mode === 'standby'
-          ? `Wake ready (${state.agcGain.toFixed(1)}×${state.dspReady ? '' : ' · RMS'})`
-          : `Listening (${Math.round(state.vadProb * 100)}%)`;
-  }
+// ------------------------------------------------------------ Throttled Meter & Orb Updates (rAF, zero querySelector spam)
+function bindMeterEls() {
+  meterEls.mic = $('#ai-mic-meter-fill');
+  meterEls.vad = $('#ai-vad-meter-fill');
+  meterEls.state = $('#ai-meter-state');
 }
 
-// Feed raw 48 kHz Int16 PCM from native Rust WASAPI mic -> AGC -> (RNNoise if ready) -> 16 kHz -> (Silero VAD or instant RMS VAD)
-function onRawPcm(b64) {
-  // Acoustic echo guard: never process mic while Edge TTS is speaking or whisper/LLM is busy
-  if (state.mode === 'speaking' || state.mode === 'transcribing' || state.mode === 'thinking' || state.busy) return;
-  if (state.mode !== 'listening' && state.mode !== 'standby') return;
-
-  const samples = b64ToInt16(b64);
-  for (let i = 0; i < samples.length; i++) pcm48Queue.push(samples[i]);
-
-  // Process exact 480-sample (10ms @ 48 kHz) frames through AGC + optional RNNoise WASM
-  while (pcm48Queue.length >= 480) {
-    let framePeak = 0;
-    for (let i = 0; i < 480; i++) {
-      const a = Math.abs(pcm48Queue[i]);
-      if (a > framePeak) framePeak = a;
+function scheduleMeterPaint() {
+  if (meterRaf) return;
+  meterRaf = requestAnimationFrame(() => {
+    meterRaf = 0;
+    if (state.active) {
+      const orb = $('#ai-orb');
+      if (orb) orb.style.setProperty('--e', (1 + state.energy * 0.46).toFixed(3));
+      const wave = $('#ai-wave');
+      if (wave) wave.style.setProperty('--lvl', clamp(state.energy, 0.08, 1).toFixed(3));
     }
-    if (framePeak > agcPeak) agcPeak = agcPeak * 0.65 + framePeak * 0.35;
-    else agcPeak = agcPeak * 0.988 + framePeak * 0.012;
-    const gain = clamp(12000 / Math.max(agcPeak, 2800), 1.0, 3.5);
-    state.agcGain = gain;
-
-    const f32 = new Float32Array(480);
-    for (let i = 0; i < 480; i++) {
-      f32[i] = clamp(pcm48Queue[i] * gain, -32700, 32700);
+    if (meterEls.mic && meterEls.mic.isConnected) {
+      meterEls.mic.style.width = Math.round(clamp(state.energy * 100, 0, 100)) + '%';
     }
-    pcm48Queue.splice(0, 480);
-
-    let clean48 = f32;
-    if (state.dspReady && rnnMod) {
-      const heapOff = rnnPtr >> 2;
-      rnnMod.HEAPF32.set(f32, heapOff);
-      rnnMod._rnnoise_process_frame(rnnCtx, rnnPtr, rnnPtr);
-      clean48 = rnnMod.HEAPF32.subarray(heapOff, heapOff + 480);
+    if (meterEls.vad && meterEls.vad.isConnected) {
+      const pct = Math.round(clamp(state.vadProb * 100, 0, 100));
+      meterEls.vad.style.width = pct + '%';
+      meterEls.vad.classList.toggle('hot', state.vadProb >= 0.40);
     }
-
-    // 3-tap low-pass decimation 48 kHz -> 16 kHz (160 samples per 10ms) + live energy meter
-    let sq = 0;
-    for (let k = 0; k < 160; k++) {
-      const j = k * 3;
-      const v = (clean48[j] + clean48[j + 1] + clean48[j + 2]) / (3 * 32768);
-      pcm16Queue.push(v);
-      sq += v * v;
+    if (meterEls.state && meterEls.state.isConnected) {
+      meterEls.state.textContent = state.micMissing
+        ? 'No mic detected'
+        : !state.micActive
+          ? 'Mic idle'
+          : state.vadProb >= 0.40
+            ? `Speech (${Math.round(state.vadProb * 100)}%)`
+            : state.mode === 'standby'
+              ? `Wake standby (${state.agcGain.toFixed(1)}×${state.dspReady ? '' : ' · RMS'})`
+              : `Listening (${Math.round(state.vadProb * 100)}%)`;
     }
-    const rms = Math.sqrt(sq / 160);
-    state.energy = state.energy * 0.60 + clamp(rms * 14, 0, 1) * 0.40;
-    if (state.active) updateOrbEnergy();
-    updateLiveMeters();
-  }
-
-  // Pack 512-sample (32 ms @ 16 kHz) frames for Silero VAD ONNX (or instant adaptive RMS VAD fallback)
-  while (pcm16Queue.length >= 512) {
-    const frame512 = new Float32Array(512);
-    for (let i = 0; i < 512; i++) frame512[i] = pcm16Queue[i];
-    pcm16Queue.splice(0, 512);
-    vadQueue.push(frame512);
-  }
-  if (!vadProcessing && vadQueue.length) drainVadQueue();
+  });
 }
 
-async function runSileroFrame(frame512) {
-  if (!state.dspReady || !ortSession) {
-    // Pure-JS adaptive RMS energy fallback VAD so Mic works immediately on fresh installs
-    let sq = 0;
-    for (let i = 0; i < frame512.length; i++) sq += frame512[i] * frame512[i];
-    const rms = Math.sqrt(sq / frame512.length);
-    if (rms < noiseFloor * 1.4) noiseFloor = noiseFloor * 0.96 + Math.max(0.006, rms) * 0.04;
-    const ratio = rms / Math.max(noiseFloor, 0.012);
-    return clamp((ratio - 1.4) / 3.2, 0, 1);
+// ------------------------------------------------------------ Safe Rich Markdown Renderer (Zero XSS, RTL/LTR auto)
+function appendInlineNodes(parent, text) {
+  // Tokenize inline code, bold, italic, markdown links, and bare https URLs safely
+  const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>()]+))/g;
+  let last = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+    const tok = m[0];
+    if (tok.startsWith('`')) {
+      const code = document.createElement('code');
+      code.className = 'ai-icode';
+      code.dir = 'ltr';
+      code.textContent = tok.slice(1, -1);
+      parent.appendChild(code);
+    } else if (tok.startsWith('**')) {
+      const strong = document.createElement('strong');
+      strong.textContent = tok.slice(2, -2);
+      parent.appendChild(strong);
+    } else if (tok.startsWith('*')) {
+      const em = document.createElement('em');
+      em.textContent = tok.slice(1, -1);
+      parent.appendChild(em);
+    } else if (tok.startsWith('[')) {
+      const a = document.createElement('button');
+      a.className = 'ai-link';
+      a.type = 'button';
+      a.textContent = m[2];
+      a.title = m[3];
+      const href = m[3];
+      a.addEventListener('click', (e) => { e.stopPropagation(); window.pillvyn.openUrl(href); });
+      parent.appendChild(a);
+    } else if (m[4]) {
+      const href = m[4].replace(/[.,;:!?)]+$/, '');
+      const trail = m[4].slice(href.length);
+      const a = document.createElement('button');
+      a.className = 'ai-link';
+      a.type = 'button';
+      a.dir = 'ltr';
+      a.textContent = href.replace(/^https?:\/\/(www\.)?/, '');
+      a.title = href;
+      a.addEventListener('click', (e) => { e.stopPropagation(); window.pillvyn.openUrl(href); });
+      parent.appendChild(a);
+      if (trail) parent.appendChild(document.createTextNode(trail));
+    }
+    last = m.index + tok.length;
   }
-  const ort = window.ort;
-  const usesV5 = vadInputNames.includes('state');
-  let feeds;
-  if (usesV5) {
-    const withCtx = new Float32Array(576);
-    withCtx.set(vadCtx, 0);
-    withCtx.set(frame512, 64);
-    vadCtx.set(frame512.subarray(512 - 64), 0);
-    feeds = {
-      input: new ort.Tensor('float32', withCtx, [1, 576]),
-      state: new ort.Tensor('float32', vadState, [2, 1, 128]),
-      sr: new ort.Tensor('int64', BigInt64Array.from([16000n]), []),
-    };
-  } else {
-    feeds = {
-      input: new ort.Tensor('float32', frame512, [1, 512]),
-      sr: new ort.Tensor('int64', BigInt64Array.from([16000n]), [1]),
-      h: new ort.Tensor('float32', vadState.subarray(0, 128), [2, 1, 64]),
-      c: new ort.Tensor('float32', vadState.subarray(128, 256), [2, 1, 64]),
-    };
-  }
-  const out = await ortSession.run(feeds);
-  if (usesV5 && out.stateN) {
-    vadState.set(out.stateN.data);
-  } else if (out.hn && out.cn) {
-    vadState.set(out.hn.data, 0);
-    vadState.set(out.cn.data, 128);
-  }
-  return out.output ? Number(out.output.data[0]) || 0 : 0;
+  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
 }
 
-async function drainVadQueue() {
-  vadProcessing = true;
-  try {
-    while (vadQueue.length) {
-      if (state.mode !== 'listening' && state.mode !== 'standby') {
-        vadQueue.length = 0;
-        break;
-      }
-      const frame = vadQueue.shift();
-      const prob = await runSileroFrame(frame);
-      state.vadProb = prob;
-      updateLiveMeters();
+function renderRichMarkdown(container, raw) {
+  container.textContent = '';
+  const text = String(raw || '').replace(/\r\n/g, '\n');
+  if (!text) return;
 
-      const isStandby = state.mode === 'standby';
-      const endSilFrames = isStandby ? 14 : 22; // ~448 ms snappy wake / ~704 ms full sentence end
-      const maxFrames = isStandby ? 210 : 620;  // ~6.7s wake + command / ~20s full prompt
+  // Split by fenced code blocks first
+  const parts = text.split(/(```[a-zA-Z0-9_+-]*\n[\s\S]*?```)/g);
+  for (const part of parts) {
+    if (!part) continue;
+    const fence = /^```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```$/.exec(part);
+    if (fence) {
+      const lang = fence[1] || 'code';
+      const codeBody = fence[2].replace(/\n$/, '');
+      const wrap = document.createElement('div');
+      wrap.className = 'ai-code-wrap';
+      wrap.dir = 'ltr';
+      const bar = document.createElement('div');
+      bar.className = 'ai-code-bar';
+      const lbl = document.createElement('span');
+      lbl.textContent = lang;
+      const cp = document.createElement('button');
+      cp.type = 'button';
+      cp.className = 'ai-code-cp';
+      cp.textContent = 'Copy';
+      cp.addEventListener('click', (e) => {
+        e.stopPropagation();
+        window.pillvyn.copy(codeBody);
+        cp.textContent = 'Copied';
+        setTimeout(() => { cp.textContent = 'Copy'; }, 1200);
+      });
+      bar.append(lbl, cp);
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      code.textContent = codeBody;
+      pre.appendChild(code);
+      wrap.append(bar, pre);
+      container.appendChild(wrap);
+      continue;
+    }
 
-      if (!inSpeech) {
-        preRoll.push(frame);
-        if (preRoll.length > PREROLL_FRAMES) preRoll.shift();
-        if (prob >= VAD_START_THRESH) {
-          inSpeech = true;
-          speechChunks = preRoll.slice();
-          speechFrames = 1;
-          silenceFrames = 0;
-          if (!isStandby) {
-            clearTimeout(state.listenTimeout);
-            setPillText('Hearing you…');
-          }
+    const lines = part.split('\n');
+    let listEl = null;
+    const flushList = () => { if (listEl) { container.appendChild(listEl); listEl = null; } };
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) { flushList(); continue; }
+      const bullet = /^(?:[-•*]|(\d+)[.)])\s+(.+)$/.exec(line);
+      if (bullet) {
+        const tag = bullet[1] ? 'ol' : 'ul';
+        if (!listEl || listEl.tagName.toLowerCase() !== tag) {
+          flushList();
+          listEl = document.createElement(tag);
+          listEl.className = 'ai-md-list';
+          listEl.dir = 'auto';
         }
+        const li = document.createElement('li');
+        li.dir = 'auto';
+        appendInlineNodes(li, bullet[2]);
+        listEl.appendChild(li);
       } else {
-        speechChunks.push(frame);
-        if (prob >= VAD_CONT_THRESH) {
-          speechFrames++;
-          silenceFrames = 0;
-        } else {
-          silenceFrames++;
-        }
-        if (silenceFrames >= endSilFrames || speechChunks.length >= maxFrames) {
-          const captured = speechChunks;
-          const valid = speechFrames >= 6; // at least ~192 ms of real voiced speech
-          resetVadEndpoint();
-          vadQueue.length = 0;
-          if (valid) {
-            await handleFinishedUtterance(captured, isStandby);
-          }
-          break;
-        }
+        flushList();
+        const heading = /^#{1,3}\s+(.+)$/.exec(line);
+        const p = document.createElement(heading ? 'div' : 'p');
+        p.className = heading ? 'ai-md-h' : 'ai-md-p';
+        p.dir = 'auto';
+        appendInlineNodes(p, heading ? heading[1] : line);
+        container.appendChild(p);
       }
     }
-  } catch (e) {
-    state.dspError = String(e && e.message || e);
-  } finally {
-    vadProcessing = false;
+    flushList();
   }
 }
 
-// ------------------------------------------------------------ STT -> Wake Word -> GapGPT Gemma 4 (SSE) -> Edge TTS
-async function handleFinishedUtterance(chunks, wasStandby) {
+// ------------------------------------------------------------ STT -> Wake Word -> GapGPT (SSE) -> Edge TTS
+async function handleFinishedUtterance(wavB64, wasStandby) {
+  if (!wavB64 || state.busy) return;
   state.busy = true;
-  const prepared = prepareSpeechChunks(chunks);
-  const wavB64 = encodeWav16k(prepared);
   try {
-    if (!wasStandby) {
-      setMode('transcribing', 'Transcribing…');
-    }
+    if (!wasStandby) setMode('transcribing', 'Transcribing…');
     const stt = await window.pillvyn.aiTranscribe(wavB64);
     if (!stt || !stt.ok || !stt.text) {
-      if (wasStandby) return;
-      setMode('listening', stt && stt.error ? stt.error : 'Didn’t catch that — try again');
+      if (wasStandby) {
+        if (state.mode === 'standby') workerSetMode('standby');
+        return;
+      }
+      setMode('listening', (stt && stt.error) ? stt.error : 'Didn’t catch that — try again');
       armListenTimeout(8000);
       return;
     }
 
     const spoken = stt.text.trim();
     if (wasStandby) {
-      if (!stt.wakeMatched) return; // Ignore background speech that didn't call PILLVYN
+      if (!stt.wakeMatched) {
+        if (state.mode === 'standby') workerSetMode('standby');
+        return;
+      }
       const pv = window.__pillvyn;
       if (pv) { pv.triggerSheen(); pv.chime('notif'); }
       const cmd = (stt.wakeCommand || '').trim();
@@ -428,6 +375,8 @@ async function handleFinishedUtterance(chunks, wasStandby) {
     await sendText(finalText, { fromVoice: true });
   } finally {
     state.busy = false;
+    if (state.mode === 'standby') workerSetMode('standby');
+    else if (state.mode === 'listening') workerSetMode('listening');
     syncMicWant();
   }
 }
@@ -452,42 +401,78 @@ function liveClientContext() {
   return { time, date, media, timer, net, notifs: hist };
 }
 
+function cancelGeneration() {
+  if (state.mode === 'thinking' || state.mode === 'transcribing') {
+    turnGen++;
+    window.pillvyn.aiCancel();
+    const partial = state.streamingText.trim();
+    state.streamingText = '';
+    state.activeTool = '';
+    state.liveTools = [];
+    if (partial) {
+      state.messages.push({ id: ++msgSeq, role: 'assistant', text: partial + ' …', tools: [], ts: Date.now() });
+    }
+    setMode(wantStandby() ? 'standby' : 'idle', 'Stopped');
+    patchAllUi();
+  }
+}
+
+function stopAll() {
+  cancelGeneration();
+  stopSpeaking();
+}
+
 async function sendText(raw, opts = {}) {
   const text = String(raw || '').trim();
   if (!text) return null;
-  stopSpeaking();
+  stopAll();
   clearTimeout(state.listenTimeout);
+  const myTurn = ++turnGen;
+
   state.active = true;
+  state.lastUserPrompt = text;
   state.activeTool = '';
+  state.liveTools = [];
   state.streamingText = '';
 
   const pv = window.__pillvyn;
   if (pv) {
     pv.st.holdUntil = Date.now() + 28000;
+    if (!pv.st.stackOpen) pv.setStack(true, 'ai');
     pv.render();
   }
 
-  state.messages.push({ role: 'user', text, ts: Date.now() });
+  state.messages.push({ id: ++msgSeq, role: 'user', text, ts: Date.now() });
   if (state.messages.length > 48) state.messages.shift();
   setMode('thinking', text);
-  notifyUi();
+  patchPanel(true);
 
   const t0 = performance.now();
   const res = await window.pillvyn.aiChat(text, liveClientContext());
+  if (myTurn !== turnGen) return { ok: false, cancelled: true };
+
   const latencyMs = Number(res && res.ms) || Math.round(performance.now() - t0);
   state.activeTool = '';
+  state.liveTools = [];
   state.streamingText = '';
+
+  if (res && res.cancelled) {
+    setMode(wantStandby() ? 'standby' : 'idle', 'Stopped');
+    patchPanel(false);
+    return res;
+  }
 
   if (!res || !res.ok) {
     const err = (res && res.error) || 'Could not reach GapGPT';
-    state.messages.push({ role: 'error', text: err, ts: Date.now() });
+    state.messages.push({ id: ++msgSeq, role: 'error', text: err, ts: Date.now() });
     setMode(wantStandby() ? 'standby' : 'idle', err);
-    notifyUi();
+    patchPanel(true);
     return res;
   }
 
   const reply = (res.reply || '').trim();
   state.messages.push({
+    id: ++msgSeq,
     role: 'assistant',
     text: reply,
     tools: Array.isArray(res.tools) ? res.tools : [],
@@ -496,8 +481,6 @@ async function sendText(raw, opts = {}) {
     ts: Date.now(),
   });
   if (state.messages.length > 48) state.messages.shift();
-  setPillText(reply || 'Done');
-  notifyUi();
 
   const autoSpeak = !pv || pv.st.settings.aiTtsAuto !== false;
   let spokeCleanly = false;
@@ -505,16 +488,22 @@ async function sendText(raw, opts = {}) {
     const tRes = await speak(reply);
     spokeCleanly = !!(tRes && tRes.ok && !tRes.cancelled);
   } else {
-    setMode(wantStandby() ? 'standby' : 'idle', reply);
+    setMode(wantStandby() ? 'standby' : 'idle', reply || 'Done');
   }
+  patchPanel(true);
 
-  // Natural conversational follow-up: after answering a voice request, stay listening for 7s
-  if (opts.fromVoice && spokeCleanly && state.active && state.status.voiceReady) {
-    resetVadEndpoint();
+  // Natural conversational follow-up after voice interaction
+  if (myTurn === turnGen && opts.fromVoice && spokeCleanly && state.active && state.status.voiceReady && !state.micMissing) {
+    workerSetMode('listening');
     setMode('listening', 'Listening for follow-up…');
     armListenTimeout(7000);
   }
   return res;
+}
+
+function regenerateLast() {
+  if (!state.lastUserPrompt || state.mode === 'thinking') return;
+  sendText(state.lastUserPrompt);
 }
 
 // ------------------------------------------------------------ Sentence-by-Sentence Streaming Edge TTS
@@ -615,13 +604,11 @@ async function speak(text, opts = {}) {
     if (myGen !== speakGen) return { ok: false, cancelled: true };
     const curRes = await nextPromise;
     if (myGen !== speakGen) return { ok: false, cancelled: true };
-
     if (i + 1 < chunks.length) {
       nextPromise = window.pillvyn.aiTts(chunks[i + 1], voice, rate, vol);
     }
     if (!firstRes) firstRes = curRes;
     if (!curRes || !curRes.ok || !curRes.audioB64) continue;
-
     await playB64Audio(curRes.audioB64, curRes.mime, vol, myGen);
   }
 
@@ -633,45 +620,85 @@ async function speak(text, opts = {}) {
   return { ...firstRes, chunks: chunks.length, cancelled: myGen !== speakGen };
 }
 
-// ------------------------------------------------------------ Mode, Mic, and UI sync
+// ------------------------------------------------------------ Mode, Mic, and Incremental UI Sync
 function wantStandby() {
   const pv = window.__pillvyn;
+  if (!state.settingsReady) return false;
   const wakeOn = !pv || !pv.st || !pv.st.settings ? true : pv.st.settings.aiWakeWord !== false;
-  // Standby wake word runs continuously when neural DSP (RNNoise + Silero) is installed
   return !!(wakeOn && state.status.rnnoise && state.status.silero);
+}
+
+function isMeterVisible() {
+  const pv = window.__pillvyn;
+  return !!(pv && pv.st.stackOpen && pv.st.stackKind === 'settings' && pv.st.settingsTab === 'ai');
 }
 
 function syncMicWant() {
   const wantListen = state.mode === 'listening' && state.status.voiceReady;
   const wantWake = state.mode === 'standby' && state.status.rnnoise && state.status.silero;
   const needMic = wantListen || wantWake;
+  const standby = !wantListen;
+  const meter = isMeterVisible();
+
   if (needMic && state.status.rnnoise && state.status.silero && !state.dspReady && !state.dspLoading) {
-    ensureDsp().then(() => {
-      if (state.mode === 'listening' || state.mode === 'standby') {
-        window.pillvyn.aiSetMic(true);
-      }
-    });
-    if (wantListen) window.pillvyn.aiSetMic(true); // instant RMS VAD fallback while DSP initializes
-  } else {
-    window.pillvyn.aiSetMic(needMic && (state.dspReady || wantListen));
+    ensureDsp().then(() => syncMicWant());
+  }
+
+  const enable = needMic && (state.dspReady || wantListen);
+  workerSetMode(enable ? (standby ? 'standby' : 'listening') : 'paused');
+
+  const sig = `${enable ? 1 : 0}|${standby ? 1 : 0}|${meter ? 1 : 0}`;
+  if (sig !== lastMicSent) {
+    lastMicSent = sig;
+    window.pillvyn.aiSetMic(enable, standby, meter);
   }
 }
 
 function armListenTimeout(ms = 10000) {
   clearTimeout(state.listenTimeout);
   state.listenTimeout = setTimeout(() => {
-    if (state.mode === 'listening' && !inSpeech) {
-      setMode(wantStandby() ? 'standby' : 'idle', 'Say “Hello PILLVYN” or click Mic');
+    if (state.mode === 'listening' && !state.inSpeech) {
+      setMode(wantStandby() ? 'standby' : 'idle', 'Say “Hello PILLVYN” or ask anything…');
       syncMicWant();
     }
   }, ms);
 }
 
+function stripMdForPill(raw) {
+  return String(raw || '')
+    .replace(/```[\s\S]*?```/g, ' [code] ')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[*_`~#>]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function setPillText(txt) {
-  state.pillText = txt || '';
+  state.pillText = stripMdForPill(txt);
   const el = $('#ai-pill-text');
-  if (el && el.firstElementChild) {
+  if (el && el.firstElementChild && el.firstElementChild.textContent !== state.pillText) {
     el.firstElementChild.textContent = state.pillText;
+    if (state.active && window.__pillvyn) window.__pillvyn.render();
+  }
+}
+
+function syncHeaderControls() {
+  const busy = state.mode === 'thinking' || state.mode === 'transcribing';
+  const sendBtn = $('#ai-head-send');
+  if (sendBtn && window.__pillvyn) {
+    sendBtn.classList.toggle('stopping', busy);
+    sendBtn.title = busy ? 'Stop generation' : 'Send (Enter)';
+    window.__pillvyn.setIcon(sendBtn, busy ? 'stop' : 'send');
+  }
+  const micBtn = $('#ai-head-mic');
+  if (micBtn) {
+    micBtn.classList.toggle('live', state.mode === 'listening');
+    micBtn.classList.toggle('muted-mic', state.micMissing);
+    micBtn.title = state.micMissing
+      ? 'No microphone detected — connect a mic or type your message'
+      : state.mode === 'listening'
+        ? 'Stop listening'
+        : 'Voice input (RNNoise + Silero VAD + Whisper)';
   }
 }
 
@@ -695,46 +722,349 @@ function setMode(next, text) {
       : next === 'standby' ? 'Wake Ready'
       : 'PILLVYN AI';
   }
-  if (stopBtn) stopBtn.classList.toggle('hidden', next !== 'speaking');
+  const canStop = next === 'speaking' || next === 'thinking' || next === 'transcribing';
+  if (stopBtn) {
+    stopBtn.classList.toggle('hidden', !canStop);
+    stopBtn.title = next === 'speaking' ? 'Stop speaking' : 'Stop generation';
+  }
   if (micBtn) micBtn.classList.toggle('active', next === 'listening');
-  if (wakeDot) wakeDot.classList.toggle('on', next === 'standby' || next === 'listening');
+  if (wakeDot) wakeDot.classList.toggle('on', !state.micMissing && (next === 'standby' || next === 'listening'));
   const tBtn = $('#t-ai');
-  if (tBtn) tBtn.classList.toggle('ai-live', next === 'standby' || next === 'listening' || next === 'speaking');
+  if (tBtn) tBtn.classList.toggle('ai-live', next === 'listening' || next === 'thinking' || next === 'speaking' || (next === 'standby' && !state.micMissing));
   syncMicWant();
-  notifyUi();
-}
-
-function updateOrbEnergy() {
-  const orb = $('#ai-orb');
-  const sc = (1 + state.energy * 0.48).toFixed(3);
-  if (orb) orb.style.setProperty('--e', sc);
-  const wave = $('#ai-wave');
-  if (wave) wave.style.setProperty('--lvl', clamp(state.energy, 0.08, 1).toFixed(3));
-}
-
-function notifyUi() {
+  syncHeaderControls();
+  patchPanel(false);
   const pv = window.__pillvyn;
-  if (!pv) return;
-  pv.render();
-  if (pv.st.stackOpen && (pv.st.stackKind === 'ai' || (pv.st.stackKind === 'settings' && pv.st.settingsTab === 'ai'))) {
-    if (pv.refreshAiView) pv.refreshAiView();
+  if (pv) pv.render();
+}
+
+// ------------------------------------------------------------ Incremental AI Panel Mount & Patch (Zero DOM Destruction!)
+function svgIcon(name) {
+  return window.__pillvyn && window.__pillvyn.svg ? window.__pillvyn.svg(name) : '';
+}
+
+function statusDescriptor() {
+  const modelShort = (state.status.model || 'gapgpt-gemma-26b-a4b').replace(/^gapgpt-/, '');
+  if (state.install && !state.install.done) {
+    return { cls: 'warn', text: `${state.install.step || 'Installing…'} (${state.install.pct || 0}%)` };
+  }
+  if (state.mode === 'listening') return { cls: 'live', text: state.inSpeech ? 'Hearing speech…' : 'Listening — speak Persian or English' };
+  if (state.mode === 'transcribing') return { cls: 'live', text: 'Recognizing speech…' };
+  if (state.mode === 'thinking') {
+    return { cls: 'busy', text: state.activeTool ? `Running ${state.activeTool}…` : state.streamingText ? 'Streaming response…' : 'Gemma 4 thinking…' };
+  }
+  if (state.mode === 'speaking') return { cls: 'live', text: 'Speaking with Edge Neural TTS' };
+  if (state.micMissing) return { cls: 'soft', text: `${modelShort} · Text chat ready (no mic detected)` };
+  if (state.mode === 'standby') return { cls: 'ok', text: `${modelShort} · Wake ready (“Hello PILLVYN”)` };
+  return { cls: 'ok', text: `${modelShort} · Ready · 32 Windows & Island tools` };
+}
+
+function patchStatusBar() {
+  const bar = $('#ai-status-bar');
+  if (!bar) return;
+  const info = statusDescriptor();
+  const dot = bar.querySelector('.ai-sdot');
+  const txt = bar.querySelector('.ai-stxt');
+  if (dot) dot.className = 'ai-sdot ' + info.cls;
+  if (txt && txt.textContent !== info.text) txt.textContent = info.text;
+}
+
+function createMessageEl(m, isLastAssistant) {
+  const row = document.createElement('div');
+  row.className = 'row set ai-msg ' + (m.role === 'user' ? 'user' : m.role === 'error' ? 'err' : 'bot');
+  row.dataset.mid = String(m.id);
+
+  if (m.tools && m.tools.length) {
+    const tb = document.createElement('div');
+    tb.className = 'ai-tools';
+    m.tools.forEach((t) => {
+      const c = document.createElement('span');
+      c.className = 'ai-tool-chip';
+      c.textContent = '✓ ' + t;
+      tb.appendChild(c);
+    });
+    row.appendChild(tb);
+  }
+
+  const txt = document.createElement('div');
+  txt.className = 'ai-msg-txt';
+  txt.dir = 'auto';
+  if (m.role === 'assistant') renderRichMarkdown(txt, m.text);
+  else txt.textContent = m.text;
+  row.appendChild(txt);
+
+  if (m.role === 'assistant' && m.text) {
+    const bar = document.createElement('div');
+    bar.className = 'ai-msg-acts';
+    const spk = document.createElement('button');
+    spk.type = 'button';
+    spk.title = 'Speak with Edge TTS';
+    spk.innerHTML = svgIcon('volume') + '<span>Speak</span>';
+    spk.addEventListener('click', () => speak(m.text));
+
+    const cp = document.createElement('button');
+    cp.type = 'button';
+    cp.title = 'Copy reply';
+    cp.innerHTML = svgIcon('copy') + '<span>Copy</span>';
+    cp.addEventListener('click', () => {
+      window.pillvyn.copy(m.text);
+      if (window.__pillvyn) window.__pillvyn.flash('Copied reply');
+    });
+
+    const pin = document.createElement('button');
+    pin.type = 'button';
+    pin.title = 'Save to Quick Notes';
+    pin.innerHTML = svgIcon('jot') + '<span>Pin</span>';
+    pin.addEventListener('click', () => {
+      window.pillvyn.noteSave(null, m.text.slice(0, 600), 0);
+      if (window.__pillvyn) { window.__pillvyn.chime('tick'); window.__pillvyn.flash('Saved to Notes'); }
+    });
+
+    bar.append(spk, cp, pin);
+    if (isLastAssistant) {
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'ai-retry-btn';
+      retry.title = 'Regenerate response';
+      retry.innerHTML = svgIcon('reset') + '<span>Retry</span>';
+      retry.addEventListener('click', regenerateLast);
+      bar.appendChild(retry);
+    }
+    if (m.latencyMs) {
+      const lat = document.createElement('span');
+      lat.className = 'ai-lat dim';
+      lat.textContent = (m.latencyMs / 1000).toFixed(1) + 's';
+      bar.appendChild(lat);
+    }
+    row.appendChild(bar);
+  }
+  return row;
+}
+
+function mountPanel(stackList) {
+  stackList.textContent = '';
+
+  const stage = document.createElement('div');
+  stage.id = 'ai-stage';
+  stage.className = 'ai-stage';
+
+  // Compact themed live status bar
+  const sbar = document.createElement('div');
+  sbar.id = 'ai-status-bar';
+  sbar.className = 'ai-status-bar';
+  const sdot = document.createElement('i');
+  sdot.className = 'ai-sdot';
+  const stxt = document.createElement('span');
+  stxt.className = 'ai-stxt';
+  sbar.append(sdot, stxt);
+
+  // Welcome card (toggled without rebuilding stage)
+  const welcome = document.createElement('div');
+  welcome.id = 'ai-welcome';
+  welcome.className = 'row set ai-welcome';
+  const hdr = document.createElement('div');
+  hdr.className = 'ai-welcome-hdr';
+  const hb = document.createElement('b');
+  hb.textContent = 'PILLVYN v4.1 Intelligence';
+  const hsub = document.createElement('span');
+  hsub.className = 'dim';
+  hsub.textContent = 'GapGPT Gemma 4 26B · 32 Windows & Island Tools · Auto FA/EN';
+  hdr.append(hb, hsub);
+
+  const chips = document.createElement('div');
+  chips.className = 'ai-prompts';
+  [
+    'Check my RAM, CPU & battery',
+    'سلام پیلوین! تایمر ۵ دقیقه بذار و تم رو سایبرپانک کن',
+    'Generate a strong password & open Notes',
+    'Switch theme to Sakura Glass',
+  ].forEach((prompt) => {
+    const bt = document.createElement('button');
+    bt.type = 'button';
+    bt.className = 'ai-prompt';
+    bt.dir = 'auto';
+    bt.textContent = prompt;
+    bt.addEventListener('click', () => sendText(prompt));
+    chips.appendChild(bt);
+  });
+  welcome.append(hdr, chips);
+
+  const feed = document.createElement('div');
+  feed.id = 'ai-feed';
+  feed.className = 'ai-feed';
+
+  const live = document.createElement('div');
+  live.id = 'ai-live-card';
+  live.className = 'row set ai-msg bot streaming hidden';
+  const liveTools = document.createElement('div');
+  liveTools.id = 'ai-live-tools';
+  liveTools.className = 'ai-tools';
+  const liveBusy = document.createElement('div');
+  liveBusy.id = 'ai-live-busy';
+  liveBusy.className = 'ai-live-busy';
+  liveBusy.innerHTML = '<span class="ai-dots"><i></i><i></i><i></i></span><span id="ai-live-busy-txt" class="dim"></span>';
+  const liveTxt = document.createElement('div');
+  liveTxt.id = 'ai-stream-txt';
+  liveTxt.className = 'ai-msg-txt';
+  liveTxt.dir = 'auto';
+  const caret = document.createElement('span');
+  caret.id = 'ai-live-caret';
+  caret.className = 'ai-caret';
+  live.append(liveTools, liveBusy, liveTxt, caret);
+
+  stage.append(sbar, welcome, feed, live);
+  stackList.appendChild(stage);
+
+  patchPanel(true);
+}
+
+function patchPanel(forceScroll) {
+  const pv = window.__pillvyn;
+  if (!pv || !pv.st.stackOpen || pv.st.stackKind !== 'ai') return;
+  const list = $('#stack-list');
+  const stage = $('#ai-stage');
+  if (!list || !stage) return;
+
+  const nearBottom = forceScroll || (list.scrollHeight - list.scrollTop - list.clientHeight < 72);
+
+  syncHeaderControls();
+  patchStatusBar();
+
+  const welcome = $('#ai-welcome');
+  const hasMsgs = state.messages.length > 0 || !!state.streamingText || state.mode === 'thinking' || state.mode === 'transcribing';
+  if (welcome) welcome.classList.toggle('hidden', hasMsgs);
+
+  // Incremental diff of #ai-feed by stable data-mid (NEVER destroys existing message nodes or text selection!)
+  const feed = $('#ai-feed');
+  if (feed) {
+    const existing = new Map();
+    for (const child of [...feed.children]) {
+      existing.set(child.dataset.mid, child);
+    }
+    const wantIds = new Set(state.messages.map((m) => String(m.id)));
+    for (const [id, el] of existing) {
+      if (!wantIds.has(id)) el.remove();
+    }
+    let lastAsstId = null;
+    for (let i = state.messages.length - 1; i >= 0; i--) {
+      if (state.messages[i].role === 'assistant') { lastAsstId = state.messages[i].id; break; }
+    }
+    state.messages.forEach((m) => {
+      const sid = String(m.id);
+      let el = existing.get(sid);
+      if (!el) {
+        el = createMessageEl(m, m.id === lastAsstId);
+        feed.appendChild(el);
+      } else {
+        const retry = el.querySelector('.ai-retry-btn');
+        if (retry && m.id !== lastAsstId) retry.remove();
+      }
+    });
+  }
+
+  // Live streaming / tool / thinking card
+  const live = $('#ai-live-card');
+  if (live) {
+    const showLive = state.mode === 'thinking' || state.mode === 'transcribing';
+    live.classList.toggle('hidden', !showLive);
+    if (showLive) {
+      const lt = $('#ai-live-tools');
+      if (lt) {
+        lt.textContent = '';
+        for (const t of state.liveTools) {
+          const sp = document.createElement('span');
+          sp.className = 'ai-tool-chip' + (t.status === 'running' ? ' running' : '');
+          sp.textContent = (t.status === 'running' ? '⚙ ' : '✓ ') + (t.badge || t.name);
+          lt.appendChild(sp);
+        }
+        lt.classList.toggle('hidden', !state.liveTools.length);
+      }
+      const ltxt = $('#ai-stream-txt');
+      const lbusy = $('#ai-live-busy');
+      const lbusyTxt = $('#ai-live-busy-txt');
+      const lcaret = $('#ai-live-caret');
+      const hasStream = !!state.streamingText;
+      if (ltxt) {
+        ltxt.classList.toggle('hidden', !hasStream);
+        if (hasStream) renderRichMarkdown(ltxt, state.streamingText);
+      }
+      if (lcaret) lcaret.classList.toggle('hidden', !hasStream);
+      if (lbusy) {
+        lbusy.classList.toggle('hidden', hasStream);
+        if (!hasStream && lbusyTxt) {
+          lbusyTxt.textContent = state.mode === 'transcribing'
+            ? 'Recognizing speech…'
+            : state.activeTool
+              ? `Running ${state.activeTool}…`
+              : 'Thinking with GapGPT Gemma 4…';
+        }
+      }
+    }
+  }
+
+  if (nearBottom) {
+    list.scrollTop = list.scrollHeight;
   }
 }
 
+function patchSettingsCard() {
+  bindMeterEls();
+  const card = $('#ai-engine-card');
+  if (!card) return;
+  const stt = state.status || {};
+  const fullLocal = !!(stt.localReady || (stt.rnnoise && stt.silero && stt.whisperBin && stt.whisperModel));
+  const badge = card.querySelector('.ai-state-pill');
+  if (badge) {
+    badge.className = 'ai-state-pill' + (fullLocal || stt.voiceReady ? ' ok' : '');
+    badge.textContent = stt.installing || (state.install && !state.install.done)
+      ? 'Installing…'
+      : fullLocal ? 'Local + Cloud Ready'
+      : stt.voiceReady ? 'Cloud Active'
+      : 'Setup needed';
+  }
+  const pwrap = card.querySelector('.ai-prog-wrap');
+  if (pwrap) {
+    const showProg = !!(state.install && (!state.install.done || state.install.error));
+    pwrap.classList.toggle('hidden', !showProg);
+    if (showProg) {
+      const plbl = pwrap.querySelector('.ai-prog-lbl');
+      const fill = pwrap.querySelector('.ai-prog i');
+      if (plbl) plbl.textContent = state.install.error ? 'Error: ' + state.install.error : `${state.install.step} (${state.install.pct || 0}%)`;
+      if (fill) fill.style.width = clamp(state.install.pct || 0, 0, 100) + '%';
+    }
+  }
+  const errEl = card.querySelector('.ai-err-inline');
+  if (errEl) {
+    const msg = state.dspError || state.micError || '';
+    errEl.textContent = msg;
+    errEl.classList.toggle('hidden', !msg);
+  }
+  scheduleMeterPaint();
+}
+
+function patchAllUi() {
+  patchPanel(false);
+  patchSettingsCard();
+  const pv = window.__pillvyn;
+  if (pv) pv.render();
+}
+
+// ------------------------------------------------------------ Public Control Actions
 async function startListening() {
-  stopSpeaking();
+  stopAll();
   await refreshStatus();
   state.active = true;
+  state.inSpeech = false;
   const pv = window.__pillvyn;
   if (pv) {
     pv.st.holdUntil = Date.now() + 20000;
     pv.render();
   }
-  // Load neural RNNoise + Silero DSP if installed; otherwise instant RMS fallback VAD still captures speech!
   if (state.status.rnnoise && state.status.silero) {
     await ensureDsp();
   }
-  resetVadEndpoint();
+  const w = ensureWorker();
+  if (w) w.postMessage({ type: 'reset' });
   setMode('listening', 'Listening… speak Persian or English');
   if (pv) { pv.triggerSheen(); pv.chime('tick'); }
   armListenTimeout(10000);
@@ -756,6 +1086,14 @@ function openPanel(listenNow) {
     pv.st.holdUntil = Date.now() + 24000;
     pv.setStack(true, 'ai');
     pv.render();
+    if (!listenNow) {
+      setTimeout(() => {
+        const inp = $('#ai-input');
+        if (inp && pv.st.stackOpen && pv.st.stackKind === 'ai' && pv.holdKeys) {
+          pv.holdKeys(() => inp.focus());
+        }
+      }, 60);
+    }
   }
   refreshStatus().then(() => {
     if (listenNow && state.status.voiceReady) startListening();
@@ -764,9 +1102,10 @@ function openPanel(listenNow) {
 
 function closeAll() {
   clearTimeout(state.listenTimeout);
-  stopSpeaking();
+  stopAll();
   state.active = false;
   state.streamingText = '';
+  state.liveTools = [];
   setMode(wantStandby() ? 'standby' : 'idle', 'Say “Hello PILLVYN” or ask anything…');
   const pv = window.__pillvyn;
   if (pv) {
@@ -776,36 +1115,36 @@ function closeAll() {
 }
 
 function clearChat() {
+  stopAll();
   state.messages = [];
   state.streamingText = '';
+  state.liveTools = [];
+  state.lastUserPrompt = '';
   window.pillvyn.aiClear();
   setPillText('Conversation cleared');
-  notifyUi();
+  patchPanel(false);
 }
 
 async function refreshStatus() {
   const s = await window.pillvyn.aiStatus();
   if (s && typeof s === 'object') {
     state.status = { ...state.status, ...s };
-    if (wantStandby() && state.mode === 'idle') {
-      setMode('standby', state.pillText);
-    } else if (!wantStandby() && state.mode === 'standby') {
-      setMode('idle', state.pillText);
-    }
-    notifyUi();
+    if (wantStandby() && state.mode === 'idle') setMode('standby', state.pillText);
+    else if (!wantStandby() && state.mode === 'standby') setMode('idle', state.pillText);
+    patchAllUi();
   }
   return state.status;
 }
 
 async function install(modelId) {
   state.install = { step: 'Starting download…', pct: 2, done: false, error: null };
-  notifyUi();
+  patchAllUi();
   return window.pillvyn.aiInstall(modelId || state.status.modelId || 'small-q5');
 }
 
 // ------------------------------------------------------------ Wire Pill Controls & Backend Events
 $('#ai-pill-mic').addEventListener('click', toggleMic);
-$('#ai-pill-stop').addEventListener('click', stopSpeaking);
+$('#ai-pill-stop').addEventListener('click', stopAll);
 $('#ai-pill-chat').addEventListener('click', () => {
   const pv = window.__pillvyn;
   if (!pv) return;
@@ -814,60 +1153,88 @@ $('#ai-pill-chat').addEventListener('click', () => {
 });
 $('#ai-pill-close').addEventListener('click', closeAll);
 
-window.pillvyn.onAiPcm(onRawPcm);
+window.pillvyn.onAiPcm((b64) => {
+  if (state.mode !== 'listening' && state.mode !== 'standby') return;
+  if (state.busy) return;
+  const w = ensureWorker();
+  if (w) w.postMessage({ type: 'pcm', b64 });
+});
+
+if (window.pillvyn.onAiLevel) {
+  window.pillvyn.onAiLevel((ev) => {
+    if (!ev || typeof ev.energy !== 'number') return;
+    state.energy = state.energy * 0.5 + ev.energy * 0.5;
+    state.vadProb = 0;
+    scheduleMeterPaint();
+  });
+}
+
 window.pillvyn.onAiMic((m) => {
   state.micActive = !!(m && m.active);
+  state.micMissing = !!(m && m.missing);
   state.micError = (m && m.error) || '';
   if (state.micError && state.mode === 'listening') {
-    setMode('idle', 'Mic error: ' + state.micError);
+    setMode(wantStandby() ? 'standby' : 'idle', state.micError);
   }
-  updateLiveMeters();
-  notifyUi();
+  syncHeaderControls();
+  patchStatusBar();
+  patchSettingsCard();
 });
+
 window.pillvyn.onAiInstall((p) => {
   state.install = p;
   if (p && p.done) {
     refreshStatus();
   } else {
-    notifyUi();
+    patchStatusBar();
+    patchSettingsCard();
   }
 });
+
 window.pillvyn.onAiStatus((s) => {
   if (s && typeof s === 'object') {
     state.status = { ...state.status, ...s };
     if (wantStandby() && state.mode === 'idle') setMode('standby', state.pillText);
-    notifyUi();
+    patchAllUi();
   }
 });
+
 window.pillvyn.onAiTool((t) => {
   if (!t || !t.name) return;
   if (t.status === 'running') {
     state.activeTool = t.name;
+    state.liveTools.push({ name: t.name, badge: t.name, status: 'running' });
     if (state.mode === 'thinking') {
       setPillText('Running ' + t.name + '…');
       const lbl = $('#ai-pill-state');
       if (lbl) lbl.textContent = 'Action';
     }
-    notifyUi();
+    patchPanel(true);
+  } else if (t.status === 'done') {
+    const slot = [...state.liveTools].reverse().find((x) => x.name === t.name && x.status === 'running');
+    if (slot) { slot.status = 'done'; if (t.badge) slot.badge = t.badge; }
+    state.activeTool = '';
+    patchPanel(false);
   }
 });
+
 window.pillvyn.onAiStream((ev) => {
   if (!ev || typeof ev.text !== 'string') return;
+  if (state.mode !== 'thinking') return;
   state.streamingText = ev.text;
   state.activeTool = '';
-  const preview = ev.text.replace(/\s+/g, ' ').trim();
-  if (preview) setPillText(preview);
-  const lbl = $('#ai-pill-state');
-  if (lbl && state.mode === 'thinking') lbl.textContent = 'Live';
-  const liveEl = $('#ai-stream-txt');
-  if (liveEl) {
-    liveEl.textContent = ev.text;
-    const list = $('#stack-list');
-    if (list) list.scrollTop = list.scrollHeight;
-  } else {
-    notifyUi();
+  if (!streamRaf) {
+    streamRaf = requestAnimationFrame(() => {
+      streamRaf = 0;
+      const preview = state.streamingText.replace(/\s+/g, ' ').trim();
+      if (preview) setPillText(preview);
+      const lbl = $('#ai-pill-state');
+      if (lbl && state.mode === 'thinking') lbl.textContent = 'Live';
+      patchPanel(false);
+    });
   }
 });
+
 window.pillvyn.onAiAction((act) => {
   const pv = window.__pillvyn;
   if (!pv || !act) return;
@@ -920,7 +1287,7 @@ window.pillvyn.onAiAction((act) => {
   }
 });
 
-// Boot status sync -> immediately arms RNNoise + Silero VAD wake-word standby if ready
+// Boot status sync (waits for settings load before arming mic so aiWakeWord=false is always respected!)
 setTimeout(() => { refreshStatus(); }, 450);
 
 window.pillvynAi = {
@@ -933,16 +1300,24 @@ window.pillvynAi = {
   startListening,
   toggleMic,
   sendText,
+  cancelGeneration,
+  stopAll,
+  regenerateLast,
   speak,
   stopSpeaking,
   clearChat,
+  mountPanel,
+  patchPanel,
+  patchSettingsCard,
+  renderRichMarkdown,
   splitSentences,
-  prepareSpeechChunks,
+  encodeWav16k,
+  syncMicWant,
   syncStandby() {
+    state.settingsReady = true;
     if (wantStandby() && state.mode === 'idle') setMode('standby', state.pillText);
     else if (!wantStandby() && state.mode === 'standby') setMode('idle', state.pillText);
     syncMicWant();
   },
-  encodeWav16k,
 };
 })();

@@ -142,7 +142,7 @@ pub fn tool_definitions(full_access: bool) -> Value {
                     "properties": {
                         "theme": {
                             "type": "string",
-                            "enum": ["glass", "frost", "black", "aurora", "nebula", "crystal", "solar", "venom"]
+                            "enum": ["glass", "frost", "black", "aurora", "nebula", "crystal", "solar", "venom", "cyber", "sakura", "emerald", "prism"]
                         }
                     },
                     "required": ["theme"]

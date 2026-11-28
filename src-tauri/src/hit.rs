@@ -139,9 +139,10 @@ pub fn start() {
         };
         let (mut last, mut last_emit, mut was_near) = ((i32::MIN, i32::MIN), Instant::now(), false);
         let (mut down, mut ours, mut tick, mut said_at) = (false, false, 0u64, 0u64);
+        let mut far_idle = false;
         place(h);
         loop {
-            std::thread::sleep(Duration::from_millis(16));
+            std::thread::sleep(Duration::from_millis(if far_idle { 32 } else { 16 }));
             tick += 1;
             if !IsWindow(Some(h)).as_bool() {
                 break;
@@ -184,6 +185,11 @@ pub fn start() {
                 (pt.y - r.top) as f64 / scale,
             );
             let near = x > -80.0 && x < WIN_W + 80.0 && y > -80.0 && y < WIN_H + 80.0;
+            far_idle = !near
+                && !was_near
+                && !INTERACTIVE.load(SeqCst)
+                && !TYPING.load(SeqCst)
+                && y > WIN_H + 40.0;
             if (near || was_near)
                 && (pt.x, pt.y) != last
                 && last_emit.elapsed() >= Duration::from_millis(30)

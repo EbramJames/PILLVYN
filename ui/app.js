@@ -61,6 +61,7 @@ const ICONS = {
   ext: `<path ${S} d="M14 5h5v5M19 5l-8.5 8.5M10 6.5H6.5A2 2 0 0 0 4.5 8.5v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V14"/>`,
   ai: `<path ${S} d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><circle fill="currentColor" cx="18.2" cy="17.8" r="1.4"/><circle fill="currentColor" cx="6" cy="17.2" r="1"/>`,
   send: `<path ${S} d="M12 19V5M6 11l6-6 6 6"/>`,
+  stop: `<rect fill="currentColor" x="6.5" y="6.5" width="11" height="11" rx="2.4"/>`,
   trash: `<path ${S} d="M4.5 7h15M9.5 7V5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v2M7 7l.8 12a1.5 1.5 0 0 0 1.5 1.4h5.4a1.5 1.5 0 0 0 1.5-1.4L17 7"/>`,
 };
 const svg = (name) => `<svg viewBox="0 0 24 24">${ICONS[name] || ''}</svg>`;
@@ -112,6 +113,8 @@ setInterval(() => syncMouse(true), 500);      // repeated, so one lost message c
 const timer = { left: 25 * 60000, total: 25 * 60000, endAt: 0, running: false, done: false };
 const views = Object.fromEntries($$('.view').map((v) => [v.dataset.view, v]));
 let cur = 'idle';
+let cachedW = 84;
+const islandLeft = () => (window.innerWidth - cachedW) / 2;
 
 // music counts only when it is not a video and nothing is running fullscreen (a film, a game)
 const musicOn = () => st.media.active && !(st.hideVideo && (st.media.video || st.full));
@@ -124,8 +127,9 @@ function pickView() {
   if (st.notif) return 'notif';
   if (now < st.volUntil) return 'vol';
   if (now < st.hudUntil) return 'hud';
-  const aiActive = window.pillvynAi && window.pillvynAi.state.active;
-  if (aiActive && (!st.stackOpen || st.stackKind === 'ai')) return 'ai';
+  const ai = window.pillvynAi && window.pillvynAi.state;
+  const aiBusy = !!(ai && ['listening', 'transcribing', 'thinking', 'speaking'].includes(ai.mode));
+  if (ai && ((st.stackOpen && st.stackKind === 'ai') || ((ai.active || aiBusy) && !st.stackOpen && !st.manual))) return 'ai';
   if (st.manual) return st.manual;
   if (st.shelfOn && st.shelf.length) return 'held';      // held files stay on the pill until they are taken out
   const m = st.media;
@@ -150,7 +154,7 @@ function updateTuck() {
     glow.classList.toggle('off', tucked);
     if (tucked) hideTip();
     if (tucked && st.hover) { st.hover = false; island.classList.remove('hover'); syncMouse(); }
-    if (!tucked) evalHover(st.cx, st.cy);    // the cursor may already be resting where the pill lands
+    if (!tucked) { evalHover(st.cx, st.cy); ensureFrame(); }    // the cursor may already be resting where the pill lands
   }
 }
 function render() {
@@ -165,7 +169,7 @@ function render() {
   if (!st.tucked && st.cx !== undefined) hoverNow();      // the pill may have grown or shrunk under a resting cursor
   island.classList.toggle('dropping', dragging());
   if (st.tucked) {
-    if (island.dataset.w !== 'tuck') { island.dataset.w = 'tuck'; island.style.width = '56px'; }
+    if (island.dataset.w !== 'tuck') { island.dataset.w = 'tuck'; cachedW = 56; island.style.width = '56px'; }
     return;
   }
   const v = pickView();
@@ -179,15 +183,47 @@ function render() {
   const w = clamp(Math.ceil(views[cur].offsetWidth), 70, 600);
   if (island.dataset.w !== String(w)) {
     island.dataset.w = w;
+    cachedW = w;
     island.style.width = w + 'px';
     glow.style.width = w + 50 + 'px'; glow.style.marginLeft = -(w + 50) / 2 + 'px';
     if (sideN) placeSide();
   }
+  ensureFrame();
 }
-setInterval(render, 70);
+// Event-driven housekeeping: only runs render() when a timer/transition deadline actually needs checking
+// (eliminates continuous 14.3 Hz forced layout reflows while resting idle!)
+setInterval(() => {
+  const now = Date.now();
+  const need =
+    (st.volUntil && now >= st.volUntil - 180) ||
+    (st.hudUntil && now >= st.hudUntil - 180) ||
+    (st.holdUntil && now >= st.holdUntil - 180) ||
+    (st.revealUntil && now >= st.revealUntil - 180) ||
+    (st.dragAt && now - st.dragAt < 700) ||
+    (st.peekSince > 0) ||
+    (st.hover && cur === 'idle' && now - st.enteredAt >= 120) ||
+    (!st.hover && (cur === 'tools' || st.stackOpen || st.manual) && now - st.leftAt < 1400) ||
+    (st.media.active && !st.media.playing && st.pausedAt && now - st.pausedAt < 13000) ||
+    (st.autoHide && st.covered && !st.tucked && now - st.leftAt >= 850);
+  if (need) render();
+}, 140);
 
-// ------------------------------------------------------------ cursor: hover + click-through
-window.pillvyn.onCursor(({ x, y }) => { st.cx = x; st.cy = y; evalHover(x, y); });
+// ------------------------------------------------------------ cursor: hover + click-through + eyes/glint (single zero-reflow listener)
+window.pillvyn.onCursor(({ x, y }) => {
+  st.cx = x; st.cy = y;
+  evalHover(x, y);
+  if (!st.tucked) {
+    if (st.face === 'eyes' && cur === 'idle') {
+      const dx = x - window.innerWidth / 2, dy = y - 26, d = Math.hypot(dx, dy);
+      const k = d < 420 && d > 1 ? Math.min(1, d / 120) : 0;
+      face.style.setProperty('--lx', (k ? dx / d * 2.4 * k : 0).toFixed(2) + 'px');
+      face.style.setProperty('--ly', (k ? dy / d * 1.6 * k : 0).toFixed(2) + 'px');
+    }
+    if (st.shimmer && cachedW > 0) {
+      island.style.setProperty('--mx', clamp(((x - islandLeft()) / cachedW) * 100, 0, 100).toFixed(1) + '%');
+    }
+  }
+});
 function evalHover(x, y) {
   if (x === undefined) return;
   if (st.tucked) {     // stay click-through; only a deliberate rest on the top edge brings it back
@@ -198,11 +234,12 @@ function evalHover(x, y) {
   if (hoverNow()) render();
 }
 function hoverNow() {
-  const x = st.cx, y = st.cy, r = island.getBoundingClientRect();
-  let inside = x >= r.left - 6 && x <= r.right + 6 && y >= r.top - 10 && y <= r.bottom + 8;
+  const x = st.cx, y = st.cy;
+  const left = islandLeft(), right = left + cachedW, top = 8, bottom = 8 + 36;
+  let inside = x >= left - 6 && x <= right + 6 && y >= top - 10 && y <= bottom + 8;
   if (!inside && st.stackOpen) {      // the stack and the gap leading to it count as "on the island"
     const s = stackEl.getBoundingClientRect();
-    inside = x >= s.left - 4 && x <= s.right + 4 && y >= r.bottom && y <= s.bottom + 10;
+    inside = x >= s.left - 4 && x <= s.right + 4 && y >= bottom && y <= s.bottom + 10;
   }
   if (!inside && sideN) { const s = side.getBoundingClientRect(); inside = x >= s.left - 8 && x <= s.right + 4 && y >= s.top - 6 && y <= s.bottom + 6; }
   if (inside === st.hover || st.dragOut) return false;       // mid-drag the window must not switch to click-through
@@ -304,7 +341,7 @@ $$('#island [data-tip]').forEach((el) => {
 
 // Direct resting-pill click, right-click Settings Studio & Escape to dismiss open stack
 views.idle.addEventListener('click', () => {
-  st.manual = 'tools'; st.enteredAt = 0;
+  st.manual = 'tools'; st.enteredAt = 0; st.holdUntil = Math.max(st.holdUntil, Date.now() + 2600);
   triggerSheen(); emote('wink', 320); chime('tick'); render();
 });
 island.addEventListener('contextmenu', (e) => {
@@ -612,6 +649,7 @@ function setStack(open, kind) {
     stackList.scrollTop = kind === 'ai' ? stackList.scrollHeight : 0;
     stackEl.classList.add('fresh'); clearTimeout(freshT); freshT = setTimeout(() => stackEl.classList.remove('fresh'), 800);
   }
+  if (window.pillvynAi && window.pillvynAi.syncMicWant) window.pillvynAi.syncMicWant();
   render();
 }
 function addHistory(n) {
@@ -727,8 +765,8 @@ $('#t-shelf').addEventListener('dragstart', (e) => { e.preventDefault(); window.
 
 // ------------------------------------------------------------ media
 const DEFAULT_PAL = ['#1f0e6b', '#33199a', '#4c2cbf'];     // dark violet night sky (deep enough that white text stays easy to read)
-// Skins: studio-grade animated surfaces the pill can wear. At rest they move slowly; with music they react to the sound.
-const SKIN_ORDER = ['glass', 'frost', 'black', 'aurora', 'nebula', 'crystal', 'solar', 'venom'];
+// Skins: 12 curated studio-grade animated themes (4x3 gallery) + 6 classic themes.
+const SKIN_ORDER = ['glass', 'frost', 'black', 'aurora', 'nebula', 'crystal', 'solar', 'venom', 'cyber', 'sakura', 'emerald', 'prism'];
 const THEMES = {
   glass: { name: 'Liquid Glass', short: 'Glass', pal: ['#7c4dff', '#a78bfa', '#e0e7ff'] },
   frost: { name: 'Frosted Pearl', short: 'Frost', pal: ['#4f46e5', '#6366f1', '#94a3b8'] },
@@ -738,6 +776,10 @@ const THEMES = {
   crystal: { name: 'Sapphire', short: 'Sapphire', pal: ['#2563eb', '#6366f1', '#93c5fd'] },
   solar: { name: 'Amber Horizon', short: 'Solar', pal: ['#c2410c', '#f59e0b', '#fde68a'] },
   venom: { name: 'Venom', short: 'Venom', pal: ['#3a3d47', '#8a8f9c', '#e6eaf2'] },
+  cyber: { name: 'Cyberpunk', short: 'Cyber', pal: ['#00f5ff', '#a855f7', '#ff2e97'] },
+  sakura: { name: 'Sakura Glass', short: 'Sakura', pal: ['#db2777', '#f472b6', '#fbcfe8'] },
+  emerald: { name: 'Emerald Velvet', short: 'Emerald', pal: ['#059669', '#34d399', '#fde047'] },
+  prism: { name: 'Holo Prism', short: 'Prism', pal: ['#38bdf8', '#c084fc', '#f472b6'] },
   ember: { name: 'Ember', short: 'Ember', pal: ['#a8081d', '#dc1230', '#ff4a3d'] },
   reactor: { name: 'Reactor', short: 'Reactor', pal: ['#2f8f12', '#6fd61f', '#b6ff3a'] },
   cloud: { name: 'Storm cloud', short: 'Cloud', pal: ['#7f93b3', '#b9c8e0', '#ffffff'] },
@@ -748,17 +790,23 @@ const THEMES = {
 const palette = DEFAULT_PAL;
 let lookNow = null, lookDrawn = 'sky', cloudOn = false, iceOn = false, storm = 0;
 function syncDaylight() {
-  const on = st.skin === 'frost' || (cloudOn && storm < 0.5) || iceOn;
+  const on = st.skin === 'frost' || st.skin === 'sakura' || (cloudOn && storm < 0.5) || iceOn;
   document.body.classList.toggle('daylight', on);
 }
 function syncSurfaceClasses() {
   const b = document.body.classList;
+  document.body.dataset.theme = st.skin;
   b.toggle('glass', st.skin === 'glass');
   b.toggle('frost', st.skin === 'frost');
+  b.toggle('sakura', st.skin === 'sakura');
   b.toggle('theme-aurora', st.skin === 'aurora');
   b.toggle('theme-nebula', st.skin === 'nebula');
   b.toggle('theme-crystal', st.skin === 'crystal');
   b.toggle('theme-solar', st.skin === 'solar');
+  b.toggle('theme-venom', st.skin === 'venom');
+  b.toggle('theme-cyber', st.skin === 'cyber');
+  b.toggle('theme-emerald', st.skin === 'emerald');
+  b.toggle('theme-prism', st.skin === 'prism');
   syncDaylight();
 }
 function applyPal() {       // the accent colours (glow, switches, seek bar) follow the theme — and whisper cover art while playing
@@ -972,7 +1020,7 @@ const NB = 24;
 const levels = new Float32Array(NB);
 let bass = 0, bassSlow = 0, energy = 0, heard = null, heardAt = 0;
 // the Rust side listens to what the speakers play and sends 24 band levels about 40 times a second
-window.pillvyn.onLevels((list) => { heard = list; heardAt = performance.now(); });
+window.pillvyn.onLevels((list) => { heard = list; heardAt = performance.now(); ensureFrame(); });
 function sampleLevels(t, playing) {
   if (st.fakeLevels) {
     heard = Array.isArray(st.fakeLevels)
@@ -1134,10 +1182,9 @@ const PAINT = {
     g.globalAlpha = A; g.fillStyle = streak; g.fillRect(sx, 0, 44, SKY_H);
     g.restore();
 
-    // cursor-reactive lens glint along the upper glass bevel
+    // cursor-reactive lens glint along the upper glass bevel (zero DOM reflow!)
     if (st.shimmer && st.cx !== undefined) {
-      const r = island.getBoundingClientRect();
-      const relX = clamp(st.cx - r.left, -40, W + 40);
+      const relX = clamp(st.cx - islandLeft(), -40, W + 40);
       const gx = x0 + relX;
       const lens = g.createRadialGradient(gx, 2, 0, gx, 2, 54);
       lens.addColorStop(0, 'rgba(255,255,255,0.22)');
@@ -1185,15 +1232,174 @@ const PAINT = {
     g.globalAlpha = A; g.fillStyle = streak; g.fillRect(sx, 0, 48, SKY_H);
     g.restore();
 
-    // cursor-reactive crystal highlight along the upper frost edge
+    // cursor-reactive crystal highlight along the upper frost edge (zero DOM reflow!)
     if (st.shimmer && st.cx !== undefined) {
-      const r = island.getBoundingClientRect();
-      const gx = x0 + clamp(st.cx - r.left, -40, W + 40);
+      const gx = x0 + clamp(st.cx - islandLeft(), -40, W + 40);
       const lens = g.createRadialGradient(gx, 2, 0, gx, 2, 54);
       lens.addColorStop(0, 'rgba(255,255,255,0.62)');
       lens.addColorStop(0.5, 'rgba(199,210,254,0.22)');
       lens.addColorStop(1, 'rgba(255,255,255,0)');
       g.globalAlpha = A; g.fillStyle = lens; g.fillRect(gx - 54, 0, 108, SKY_H);
+    }
+  },
+  // Cyberpunk Neon: midnight synthwave indigo with electric cyan & hot-magenta plasma beams + cyber scan sweep
+  cyber(g, t, dt, x0, x1, W, A) {
+    const bg = g.createLinearGradient(x0, 0, x1, SKY_H);
+    bg.addColorStop(0, '#07041a');
+    bg.addColorStop(0.5, '#13062e');
+    bg.addColorStop(1, '#08051c');
+    g.globalAlpha = A; g.fillStyle = bg; g.fillRect(x0, 0, W, SKY_H);
+
+    g.globalCompositeOperation = 'lighter';
+    const beams = [
+      { col: '0,245,255', sp: 0.0016, ph: 0.0, y: 12, amp: 6, b: 2 },
+      { col: '255,46,151', sp: -0.0014, ph: 2.3, y: 24, amp: 7, b: 8 },
+      { col: '168,85,247', sp: 0.0019, ph: 4.1, y: 18, amp: 6, b: 14 },
+    ];
+    for (const r of beams) {
+      const lv = levels[r.b] || 0;
+      for (let k = 0; k < 4; k++) {
+        const fx = x0 + ((k + 0.5) / 4) * W + Math.sin(t * r.sp + r.ph + k * 1.6) * (W * 0.16);
+        const fy = r.y + Math.cos(t * 0.0011 + k * 1.9 + r.ph) * r.amp;
+        const rad = 24 + lv * 34 + energy * 18;
+        const rg = g.createRadialGradient(fx, fy, 0, fx, fy, rad);
+        rg.addColorStop(0, `rgba(${r.col},${clamp(0.30 + lv * 0.36, 0, 0.62).toFixed(3)})`);
+        rg.addColorStop(1, `rgba(${r.col},0)`);
+        g.globalAlpha = A; g.fillStyle = rg; g.fillRect(fx - rad, 0, rad * 2, SKY_H);
+      }
+    }
+    // Neon cyber horizon line + diagonal laser scan
+    g.globalAlpha = A * (0.28 + bass * 0.35);
+    const hz = g.createLinearGradient(x0, 0, x1, 0);
+    hz.addColorStop(0, 'rgba(0,245,255,0)');
+    hz.addColorStop(0.35, 'rgba(0,245,255,0.85)');
+    hz.addColorStop(0.65, 'rgba(255,46,151,0.85)');
+    hz.addColorStop(1, 'rgba(255,46,151,0)');
+    g.fillStyle = hz; g.fillRect(x0, SKY_H - 2, W, 1.5);
+
+    g.save();
+    g.transform(1, 0, -0.45, 1, 0, 0);
+    const span = W + 220, sx = x0 + ((((t * 0.042) % span) + span) % span) - 80;
+    const scan = g.createLinearGradient(sx, 0, sx + 28, 0);
+    scan.addColorStop(0, 'rgba(0,245,255,0)');
+    scan.addColorStop(0.5, `rgba(0,245,255,${(0.22 + bass * 0.22).toFixed(3)})`);
+    scan.addColorStop(1, 'rgba(255,46,151,0)');
+    g.globalAlpha = A; g.fillStyle = scan; g.fillRect(sx, 0, 28, SKY_H);
+    g.restore();
+  },
+  // Sakura Glass: luminous blush rose-quartz daylight glass with soft cherry-blossom petals & peach caustics
+  sakura(g, t, dt, x0, x1, W, A) {
+    const bg = g.createLinearGradient(x0, 0, x1, SKY_H);
+    bg.addColorStop(0, `rgba(255,245,249,${(0.38 + energy * 0.14).toFixed(3)})`);
+    bg.addColorStop(0.5, `rgba(253,230,240,${(0.32 + bass * 0.12).toFixed(3)})`);
+    bg.addColorStop(1, `rgba(255,237,230,${(0.36 + energy * 0.12).toFixed(3)})`);
+    g.globalAlpha = A; g.fillStyle = bg; g.fillRect(x0, 0, W, SKY_H);
+
+    const blooms = ['244,114,182', '251,146,170', '253,186,116'];
+    for (let i = 0; i < 3; i++) {
+      const span = W + 130;
+      const cx = x0 - 65 + ((((i * 0.34 * span + t * (0.011 + i * 0.003)) % span) + span) % span);
+      const cy = i === 1 ? SKY_H - 6 : 8;
+      const rad = 28 + (levels[2 + i * 6] || 0) * 32;
+      const rg = g.createRadialGradient(cx, cy, 0, cx, cy, rad);
+      rg.addColorStop(0, `rgba(${blooms[i]},${clamp(0.18 + energy * 0.20, 0, 0.38).toFixed(3)})`);
+      rg.addColorStop(1, `rgba(${blooms[i]},0)`);
+      g.globalAlpha = A; g.fillStyle = rg; g.fillRect(cx - rad, 0, rad * 2, SKY_H);
+    }
+    // Delicate drifting cherry-blossom petals
+    for (let i = 0; i < 7; i++) {
+      const span = W + 60;
+      const px = x0 - 20 + ((((i * 0.155 * span + t * (0.014 + (i % 3) * 0.004)) % span) + span) % span);
+      const py = 6 + ((i * 11 + t * 0.006) % (SKY_H - 12)) + Math.sin(t * 0.002 + i * 1.7) * 3;
+      g.save();
+      g.translate(px, py);
+      g.rotate(t * 0.0012 + i * 1.1);
+      g.globalAlpha = A * (0.45 + (i % 2) * 0.22);
+      g.fillStyle = i % 2 === 0 ? '#f472b6' : '#fda4af';
+      g.beginPath();
+      g.ellipse(0, 0, 3.2, 1.8, 0, 0, 6.283);
+      g.fill();
+      g.restore();
+    }
+    if (st.shimmer && st.cx !== undefined) {
+      const gx = x0 + clamp(st.cx - islandLeft(), -40, W + 40);
+      const lens = g.createRadialGradient(gx, 2, 0, gx, 2, 52);
+      lens.addColorStop(0, 'rgba(255,255,255,0.72)');
+      lens.addColorStop(0.5, 'rgba(251,207,232,0.28)');
+      lens.addColorStop(1, 'rgba(255,255,255,0)');
+      g.globalAlpha = A; g.fillStyle = lens; g.fillRect(gx - 52, 0, 104, SKY_H);
+    }
+  },
+  // Emerald Velvet: rich botanical obsidian-jade with flowing emerald, mint & champagne-gold ribbons
+  emerald(g, t, dt, x0, x1, W, A) {
+    const bg = g.createLinearGradient(x0, 0, x1, SKY_H);
+    bg.addColorStop(0, '#03120d');
+    bg.addColorStop(0.5, '#07241a');
+    bg.addColorStop(1, '#04140f');
+    g.globalAlpha = A; g.fillStyle = bg; g.fillRect(x0, 0, W, SKY_H);
+
+    g.globalCompositeOperation = 'lighter';
+    const bands = [
+      { col: '16,185,129', sp: 0.0010, ph: 0.2, y: 18, amp: 7, b: 2 },
+      { col: '52,211,153', sp: -0.0008, ph: 2.4, y: 14, amp: 6, b: 8 },
+      { col: '250,204,21', sp: 0.0012, ph: 4.5, y: 24, amp: 5, b: 14 },
+    ];
+    for (const r of bands) {
+      const lv = levels[r.b] || 0;
+      for (let k = 0; k < 4; k++) {
+        const fx = x0 + ((k + 0.5) / 4) * W + Math.sin(t * r.sp + r.ph + k * 1.5) * (W * 0.15);
+        const fy = r.y + Math.cos(t * 0.0008 + k * 1.9 + r.ph) * r.amp;
+        const rad = 26 + lv * 32 + energy * 14;
+        const rg = g.createRadialGradient(fx, fy, 0, fx, fy, rad);
+        const baseA = r.b === 14 ? 0.14 : 0.28;
+        rg.addColorStop(0, `rgba(${r.col},${clamp(baseA + lv * 0.30, 0, 0.52).toFixed(3)})`);
+        rg.addColorStop(1, `rgba(${r.col},0)`);
+        g.globalAlpha = A; g.fillStyle = rg; g.fillRect(fx - rad, 0, rad * 2, SKY_H);
+      }
+    }
+    drawStars(g, t, dt, x0, x1, W, A * 0.45, 3);
+  },
+  // Holo Prism: liquid holographic titanium with live rainbow refraction bands & cursor spectrum glint
+  prism(g, t, dt, x0, x1, W, A) {
+    const bg = g.createLinearGradient(x0, 0, x1, SKY_H);
+    bg.addColorStop(0, '#090b16');
+    bg.addColorStop(0.5, '#13162b');
+    bg.addColorStop(1, '#0b0d1b');
+    g.globalAlpha = A; g.fillStyle = bg; g.fillRect(x0, 0, W, SKY_H);
+
+    g.globalCompositeOperation = 'lighter';
+    const hues = ['56,189,248', '168,85,247', '244,114,182', '251,191,36', '52,211,153'];
+    for (let i = 0; i < hues.length; i++) {
+      const lv = levels[2 + i * 4] || 0;
+      const span = W + 160;
+      const cx = x0 - 80 + ((((i * 0.2 * span + t * (0.016 + i * 0.002)) % span) + span) % span);
+      const cy = SKY_H * 0.5 + Math.sin(t * 0.001 + i * 1.4) * 8;
+      const rad = 30 + lv * 34 + energy * 16;
+      const rg = g.createRadialGradient(cx, cy, 0, cx, cy, rad);
+      rg.addColorStop(0, `rgba(${hues[i]},${clamp(0.24 + lv * 0.32, 0, 0.54).toFixed(3)})`);
+      rg.addColorStop(1, `rgba(${hues[i]},0)`);
+      g.globalAlpha = A; g.fillStyle = rg; g.fillRect(cx - rad, 0, rad * 2, SKY_H);
+    }
+    g.save();
+    g.transform(1, 0, -0.58, 1, 0, 0);
+    const span = W + 240, sx = x0 + ((((t * 0.028) % span) + span) % span) - 90;
+    const sheenG = g.createLinearGradient(sx, 0, sx + 56, 0);
+    sheenG.addColorStop(0, 'rgba(255,255,255,0)');
+    sheenG.addColorStop(0.35, 'rgba(56,189,248,0.18)');
+    sheenG.addColorStop(0.5, `rgba(255,255,255,${(0.24 + bass * 0.16).toFixed(3)})`);
+    sheenG.addColorStop(0.65, 'rgba(244,114,182,0.18)');
+    sheenG.addColorStop(1, 'rgba(255,255,255,0)');
+    g.globalAlpha = A; g.fillStyle = sheenG; g.fillRect(sx, 0, 56, SKY_H);
+    g.restore();
+
+    if (st.shimmer && st.cx !== undefined) {
+      const gx = x0 + clamp(st.cx - islandLeft(), -40, W + 40);
+      const lens = g.createRadialGradient(gx, 3, 0, gx, 3, 56);
+      lens.addColorStop(0, 'rgba(255,255,255,0.34)');
+      lens.addColorStop(0.45, 'rgba(56,189,248,0.16)');
+      lens.addColorStop(0.75, 'rgba(244,114,182,0.12)');
+      lens.addColorStop(1, 'rgba(255,255,255,0)');
+      g.globalAlpha = A; g.fillStyle = lens; g.fillRect(gx - 56, 0, 112, SKY_H);
     }
   },
   // Amber Horizon (Solar): volcanic obsidian transitioning into warm molten-gold dusk flares
@@ -1553,46 +1759,67 @@ function drawLook(t, dt, live) {
   g.clearRect(0, 0, SKY_W, SKY_H);
   if (skyA < 0.01) return;
   // behind a row of buttons or a line of text the skin steps back, so everything stays easy to read
-  const want = cur === 'idle' || ['frost', 'cloud', 'water', 'lava', 'ice'].includes(lookDrawn) ? 1 : cur === 'media' || cur === 'held' ? 0.72 : lookDrawn === 'sky' ? 0.8 : 0.55;
+  const brightScene = ['frost', 'sakura', 'cloud', 'water', 'lava', 'ice'].includes(lookDrawn);
+  const want = cur === 'idle' || brightScene ? 1 : cur === 'media' || cur === 'held' ? 0.72 : lookDrawn === 'sky' ? 0.8 : 0.58;
   dimA += (want - dimA) * 0.18;
-  const W = island.clientWidth, x0 = (SKY_W - W) / 2;
-  (PAINT[lookDrawn] || paintSky)(g, t, dt, x0, x0 + W, W, skyA * dimA * (live || ['frost', 'cloud', 'water', 'lava', 'ice'].includes(lookDrawn) ? 1 : 0.9));
+  const W = cachedW || island.clientWidth, x0 = (SKY_W - W) / 2;
+  (PAINT[lookDrawn] || paintSky)(g, t, dt, x0, x0 + W, W, skyA * dimA * (live || brightScene ? 1 : 0.9));
   g.globalCompositeOperation = 'source-over'; g.globalAlpha = 1;
 }
 const barsC = $('#bars'), barsG = barsC.getContext('2d');
-let idleFrames = 0, lastT = 0, lastPaint = 0;
+let idleFrames = 0, lastT = 0, lastPaint = 0, rafId = 0;
+function ensureFrame() {
+  if (!rafId) rafId = requestAnimationFrame(frame);
+}
 function frame(t) {
-  requestAnimationFrame(frame);
+  rafId = 0;
   const playing = st.media.playing && musicOn();
-  const look = st.skin !== 'black' ? st.skin : playing && st.visuals && st.react ? 'sky' : null;      // plain obsidian gets night sky while music plays; Liquid Glass & animated themes stay active
+  const look = st.skin !== 'black' ? st.skin : playing && st.visuals && st.react ? 'sky' : null;
   if (look !== lookNow) {
-    if (look && lookNow) skyA = Math.min(skyA, 0.2);       // one skin gives way to another: fade the new one in
+    if (look && lookNow) skyA = Math.min(skyA, 0.2);
     lookNow = look; syncSurfaceClasses(); applyPal();
   }
   if (look) lookDrawn = look;
-  skyA += ((look ? 1 : 0) - skyA) * 0.07;
-  island.classList.toggle('sky', skyA > 0.4 && lookDrawn !== 'glass' && lookDrawn !== 'frost');
+  skyA += ((look ? 1 : 0) - skyA) * 0.08;
+  island.classList.toggle('sky', skyA > 0.4 && lookDrawn !== 'glass' && lookDrawn !== 'frost' && lookDrawn !== 'sakura');
   paintSeek();
-  if (!playing && energy < 0.004) {
-    if (skyA < 0.01) {
-      if (idleFrames++ === 2) { drawAura(t, 0, false); glow.style.opacity = 0; skyG.clearRect(0, 0, SKY_W, SKY_H); barsG.clearRect(0, 0, barsC.width, barsC.height); }
-      lastT = t;
-      return;
+
+  // True Zero-Idle-CPU sleep: pause rAF completely when tucked or static black idle!
+  const needSeek = (cur === 'media' && st.media.dur > 0 && playing) || (cur === 'timer' && timer.running) || st.scrubbing;
+  if (st.tucked) {
+    drawAura(t, 0, false);
+    lastT = t;
+    return;
+  }
+  if (!playing && energy < 0.004 && skyA < 0.01 && !look) {
+    if (idleFrames++ <= 2) {
+      drawAura(t, 0, false);
+      glow.style.opacity = 0;
+      skyG.clearRect(0, 0, SKY_W, SKY_H);
+      barsG.clearRect(0, 0, barsC.width, barsC.height);
     }
-    if (st.tucked) { drawAura(t, 0, false); return; }
-    if (t - lastPaint < (aura ? 24 : 45)) return;       // a resting skin moves slowly: about 20 frames a second is plenty
+    lastT = t;
+    if (needSeek) rafId = requestAnimationFrame(frame);
+    return;
+  }
+
+  rafId = requestAnimationFrame(frame);
+  if (!playing && energy < 0.004) {
+    const interval = aura ? 28 : st.hover ? 24 : 38; // ~26 fps calm rest, ~42 fps hover, 60 fps playing
+    if (t - lastPaint < interval) return;
   }
   idleFrames = 0;
   const dt = Math.min(0.05, (t - lastT) / 1000); lastT = t; lastPaint = t;
   sampleLevels(t, playing);
 
-  const glassRest = (st.skin === 'glass' || st.skin === 'frost') && !st.tucked ? (st.skin === 'frost' ? 0.12 : 0.16) : 0;
+  const glassRest = (st.skin === 'glass' || st.skin === 'frost' || st.skin === 'sakura' || st.skin === 'prism') && !st.tucked
+    ? (st.skin === 'frost' || st.skin === 'sakura' ? 0.14 : 0.18) : 0;
   glow.style.opacity = playing && st.react && (!aura || aura === 'lava')
     ? (skyA * clamp(0.12 + bass * 0.36, 0, 0.44)).toFixed(3)
     : glassRest.toFixed(3);
   glow.style.transform = `scale(${(1 + bass * 0.1).toFixed(3)}, ${(1 + bass * 0.45).toFixed(3)})`;
   if (st.react) { drawLook(t, dt, playing); drawAura(t, dt, playing); }
-  else {            // the theme stays calm: for a moment the painters see silence
+  else {
     const keep = levels.slice(), b = bass, bs = bassSlow, e = energy;
     levels.fill(0); bass = 0; bassSlow = 0; energy = 0;
     drawLook(t, dt, false); drawAura(t, dt, false);
@@ -1622,7 +1849,7 @@ function frame(t) {
     barsG.shadowBlur = 0;
   }
 }
-requestAnimationFrame(frame);
+ensureFrame();
 
 // ------------------------------------------------------------ track position + scrubbing
 // A hairline along the bottom of the pill shows where the track is. Bring the cursor to that edge and it
@@ -1694,6 +1921,9 @@ $('#t-date').addEventListener('click', () => {
   st.calendar = CALENDARS[(CALENDARS.indexOf(st.calendar) + 1) % CALENDARS.length];
   window.pillvyn.setCalendar(st.calendar); tick(); render();
 });
+const elITime = $('#i-time'), elTTime = $('#t-time'), elTDate = $('#t-date'), elTmTime = $('#tm-time'), elMTimer = $('#m-timer'), elTmStart = $('#tm-start');
+const tmPreBtns = $$('.tm-pre button');
+let prevHm = '', prevDate = '', prevITxt = '', prevTmTxt = '', prevRunning = null, prevFace = '', prevDone = null, prevMins = -1, tickT = 0;
 const mmss = (ms) => { const s = Math.ceil(ms / 1000), h = Math.floor(s / 3600); return (h ? h + ':' : '') + pad(Math.floor(s % 3600 / 60)) + ':' + pad(s % 60); };
 function tick() {
   const d = new Date(), hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
@@ -1702,23 +1932,33 @@ function tick() {
     timer.running = false; timer.left = 0; timer.done = true;
     chime('done'); triggerSheen(); showNotif({ app: 'Timer', title: 'Time is up', body: '', silent: true });
   }
-  const it = $('#i-time');
-  it.textContent = timer.running ? mmss(left) : hm;
-  it.classList.toggle('count', timer.running);
-  views.idle.classList.toggle('faceon', st.face === 'eyes' && !timer.running);
-  views.idle.classList.toggle('logoon', st.face === 'logo' && !timer.running);
-  $('#t-time').textContent = hm;
-  const dt = dateText(d), td = $('#t-date');
-  if (td.textContent !== dt) td.textContent = dt;
-  $('#tm-time').textContent = mmss(left);
-  $('#tm-time').classList.toggle('done', timer.done);
-  const mins = Math.round(timer.left / 60000);
-  $$('.tm-pre button').forEach((b) => b.classList.toggle('on', !timer.running && Number(b.dataset.min) === mins));
-  $('#m-timer').textContent = timer.running ? mmss(left) : '';
-  views.media.classList.toggle('timing', timer.running);
-  setIcon($('#tm-start'), timer.running ? 'pause' : 'play');
+  const tmTxt = mmss(left);
+  const iTxt = timer.running ? tmTxt : hm;
+  if (iTxt !== prevITxt) { prevITxt = iTxt; elITime.textContent = iTxt; }
+  if (hm !== prevHm) { prevHm = hm; elTTime.textContent = hm; }
+  const dt = dateText(d);
+  if (dt !== prevDate) { prevDate = dt; elTDate.textContent = dt; }
+  if (tmTxt !== prevTmTxt) { prevTmTxt = tmTxt; elTmTime.textContent = tmTxt; if (timer.running) elMTimer.textContent = tmTxt; }
+  if (timer.running !== prevRunning || st.face !== prevFace || timer.done !== prevDone) {
+    prevRunning = timer.running; prevFace = st.face; prevDone = timer.done;
+    elITime.classList.toggle('count', timer.running);
+    views.idle.classList.toggle('faceon', st.face === 'eyes' && !timer.running);
+    views.idle.classList.toggle('logoon', st.face === 'logo' && !timer.running);
+    elTmTime.classList.toggle('done', timer.done);
+    elMTimer.textContent = timer.running ? tmTxt : '';
+    views.media.classList.toggle('timing', timer.running);
+    setIcon(elTmStart, timer.running ? 'pause' : 'play');
+    if (timer.running) ensureFrame();
+  }
+  const mins = timer.running ? -1 : Math.round(timer.left / 60000);
+  if (mins !== prevMins) {
+    prevMins = mins;
+    tmPreBtns.forEach((b) => b.classList.toggle('on', !timer.running && Number(b.dataset.min) === mins));
+  }
+  clearTimeout(tickT);
+  tickT = setTimeout(tick, timer.running ? 250 : 1000);
 }
-setInterval(tick, 200);
+tick();
 
 if (navigator.getBattery) {
   navigator.getBattery().then((b) => {
@@ -2242,11 +2482,17 @@ function aiHead() {
   box.addEventListener('pointerdown', () => holdKeys(() => inp.focus()));
   inp.addEventListener('focus', () => holdKeys());
   const submit = () => {
+    const ai = window.pillvynAi;
+    if (!ai) return;
+    if (ai.state.mode === 'thinking' || ai.state.mode === 'transcribing') {
+      ai.stopAll();
+      return;
+    }
     const val = inp.value.trim();
-    if (!val || !window.pillvynAi) return;
+    if (!val) return;
     inp.value = '';
     releaseKeys(false);
-    window.pillvynAi.sendText(val);
+    ai.sendText(val);
   };
   inp.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); submit(); }
@@ -2255,11 +2501,11 @@ function aiHead() {
   const mkBtn = (icon, title, cls, fn, id) => {
     const b = document.createElement('button'); b.className = 'pillbtn round ' + cls; b.title = title;
     if (id) b.id = id;
-    b.innerHTML = svg(icon); b.addEventListener('click', fn); return b;
+    setIcon(b, icon); b.addEventListener('click', fn); return b;
   };
   const send = mkBtn('send', 'Send (Enter)', 'ai-send', submit, 'ai-head-send');
-  const mic = mkBtn('mic', 'Listen (RNNoise + Silero VAD + whisper.cpp)', 'ai-mic', () => { if (window.pillvynAi) window.pillvynAi.toggleMic(); }, 'ai-head-mic');
-  const clr = mkBtn('trash', 'Clear chat', '', () => { if (window.pillvynAi) window.pillvynAi.clearChat(); });
+  const mic = mkBtn('mic', 'Voice input (RNNoise + Silero VAD + Whisper)', 'ai-mic', () => { if (window.pillvynAi) window.pillvynAi.toggleMic(); }, 'ai-head-mic');
+  const clr = mkBtn('trash', 'New chat', '', () => { if (window.pillvynAi) window.pillvynAi.clearChat(); });
   const cfg = mkBtn('gear', 'AI Settings', '', () => { st.settingsTab = 'ai'; st.holdUntil = Date.now() + 9000; setStack(true, 'settings'); });
   const x = mkBtn('close', 'Close AI', '', () => { if (window.pillvynAi) window.pillvynAi.closeAll(); else setStack(false); });
   stackHead.append(box, send, mic, clr, cfg, x);
@@ -2267,9 +2513,9 @@ function aiHead() {
 function buildAiEngineCard() {
   const ai = (window.pillvynAi && window.pillvynAi.state) || { status: {}, install: null };
   const stt = ai.status || {};
-  const card = document.createElement('div'); card.className = 'row set ai-card'; card.style.setProperty('--i', 0);
+  const card = document.createElement('div'); card.id = 'ai-engine-card'; card.className = 'row set ai-card'; card.style.setProperty('--i', 0);
   const top = document.createElement('div'); top.className = 'ai-card-top';
-  const title = document.createElement('b'); title.textContent = 'PILLVYN v4 Voice Pipeline';
+  const title = document.createElement('b'); title.textContent = 'PILLVYN v4.1 Voice Pipeline';
   const badge = document.createElement('span');
   const fullLocal = !!(stt.localReady || (stt.rnnoise && stt.silero && stt.whisperBin && stt.whisperModel));
   badge.className = 'ai-state-pill' + (fullLocal || stt.voiceReady ? ' ok' : '');
@@ -2282,7 +2528,7 @@ function buildAiEngineCard() {
 
   const pills = document.createElement('div'); pills.className = 'ai-pills';
   [
-    ['RNNoise', stt.rnnoise],
+    ['RNNoise Worker', stt.rnnoise],
     ['Silero VAD', stt.silero],
     ['whisper.cpp', stt.whisperBin],
     [stt.modelId === 'small-q5' ? 'Small-Q5 FA+EN' : 'Base FA+EN', stt.whisperModel],
@@ -2299,7 +2545,7 @@ function buildAiEngineCard() {
     const mTop = document.createElement('div'); mTop.className = 'ai-meter-top';
     const mLbl = document.createElement('span'); mLbl.textContent = 'Live Mic & Silero VAD';
     const mSt = document.createElement('span'); mSt.id = 'ai-meter-state'; mSt.className = 'dim';
-    mSt.textContent = ai.micActive ? (ai.mode === 'standby' ? `Wake ready (${(ai.agcGain || 1).toFixed(1)}×)` : 'Listening') : 'Mic idle';
+    mSt.textContent = ai.micMissing ? 'No mic detected' : ai.micActive ? (ai.mode === 'standby' ? `Wake standby (${(ai.agcGain || 1).toFixed(1)}×)` : 'Listening') : 'Mic idle';
     mTop.append(mLbl, mSt);
     const bars = document.createElement('div'); bars.className = 'ai-meter-bars';
     const b1 = document.createElement('div'); b1.className = 'ai-meter-track'; b1.title = 'Mic level (after AGC + RNNoise)';
@@ -2313,16 +2559,15 @@ function buildAiEngineCard() {
     card.appendChild(meters);
   }
 
-  if (ai.install && (!ai.install.done || ai.install.error)) {
-    const pwrap = document.createElement('div'); pwrap.className = 'ai-prog-wrap';
-    const plbl = document.createElement('div'); plbl.className = 'ai-prog-lbl';
-    plbl.textContent = ai.install.error ? 'Error: ' + ai.install.error : `${ai.install.step} (${ai.install.pct || 0}%)`;
-    const bar = document.createElement('div'); bar.className = 'ai-prog';
-    const fill = document.createElement('i'); fill.style.width = clamp(ai.install.pct || 0, 0, 100) + '%';
-    bar.appendChild(fill);
-    pwrap.append(plbl, bar);
-    card.appendChild(pwrap);
-  }
+  const showProg = !!(ai.install && (!ai.install.done || ai.install.error));
+  const pwrap = document.createElement('div'); pwrap.className = 'ai-prog-wrap' + (showProg ? '' : ' hidden');
+  const plbl = document.createElement('div'); plbl.className = 'ai-prog-lbl';
+  plbl.textContent = showProg ? (ai.install.error ? 'Error: ' + ai.install.error : `${ai.install.step} (${ai.install.pct || 0}%)`) : '';
+  const bar = document.createElement('div'); bar.className = 'ai-prog';
+  const fill = document.createElement('i'); fill.style.width = clamp((ai.install && ai.install.pct) || 0, 0, 100) + '%';
+  bar.appendChild(fill);
+  pwrap.append(plbl, bar);
+  card.appendChild(pwrap);
 
   const acts = document.createElement('div'); acts.className = 'ai-card-acts';
   const dlBtn = document.createElement('button'); dlBtn.className = 'go' + (fullLocal ? '' : ' solid');
@@ -2330,89 +2575,18 @@ function buildAiEngineCard() {
   dlBtn.disabled = !!(stt.installing || (ai.install && !ai.install.done));
   dlBtn.addEventListener('click', () => { if (window.pillvynAi) window.pillvynAi.install(st.settings.aiWhisperModel || 'small-q5'); });
   acts.appendChild(dlBtn);
-  if (ai.dspError || ai.micError) {
-    const err = document.createElement('span'); err.className = 'dim ai-err-inline'; err.textContent = ai.dspError || ai.micError;
-    acts.appendChild(err);
-  }
+  const errMsg = ai.dspError || ai.micError || '';
+  const err = document.createElement('span'); err.className = 'dim ai-err-inline' + (errMsg ? '' : ' hidden'); err.textContent = errMsg;
+  acts.appendChild(err);
   card.appendChild(acts);
   return card;
 }
 function renderAi() {
   $('#stack-clear').classList.add('hidden');
   aiHead();
-  const ai = (window.pillvynAi && window.pillvynAi.state) || { status: {}, messages: [], mode: 'idle' };
-  const stt = ai.status || {};
-
-  if (ai.install && !ai.install.done) {
-    stackList.appendChild(buildAiEngineCard());
+  if (window.pillvynAi && window.pillvynAi.mountPanel) {
+    window.pillvynAi.mountPanel(stackList);
   }
-
-  if (!ai.messages.length && !ai.streamingText) {
-    const intro = document.createElement('div'); intro.className = 'row set ai-welcome';
-    const hdr = document.createElement('div'); hdr.className = 'ai-welcome-hdr';
-    hdr.innerHTML = `<b>Hello, I’m PILLVYN v4 AI</b><span class="dim">GapGPT Gemma 4 26B · 32 Windows &amp; Island Tools · Auto FA/EN</span>`;
-    const chips = document.createElement('div'); chips.className = 'ai-prompts';
-    [
-      'Check my RAM, CPU & battery',
-      'سلام پیلوین! تایمر ۵ دقیقه بذار و تاریخ رو شمسی کن',
-      'Generate a strong password & open Notes',
-      'Switch theme to Frosted Pearl',
-    ].forEach((prompt) => {
-      const bt = document.createElement('button'); bt.className = 'ai-prompt'; bt.dir = 'auto'; bt.textContent = prompt;
-      bt.addEventListener('click', () => { if (window.pillvynAi) window.pillvynAi.sendText(prompt); });
-      chips.appendChild(bt);
-    });
-    intro.append(hdr, chips);
-    stackList.appendChild(intro);
-  } else {
-    ai.messages.forEach((m, i) => {
-      const row = document.createElement('div');
-      row.className = 'row set ai-msg ' + (m.role === 'user' ? 'user' : m.role === 'error' ? 'err' : 'bot');
-      row.style.setProperty('--i', Math.min(i, 6));
-      if (m.tools && m.tools.length) {
-        const tb = document.createElement('div'); tb.className = 'ai-tools';
-        m.tools.forEach((t) => { const c = document.createElement('span'); c.className = 'ai-tool-chip'; c.textContent = '✓ ' + t; tb.appendChild(c); });
-        row.appendChild(tb);
-      }
-      const txt = document.createElement('div'); txt.className = 'ai-msg-txt'; txt.dir = 'auto'; txt.textContent = m.text;
-      row.appendChild(txt);
-      if (m.role === 'assistant' && m.text) {
-        const bar = document.createElement('div'); bar.className = 'ai-msg-acts';
-        const spk = document.createElement('button'); spk.title = 'Speak with Edge TTS'; spk.innerHTML = svg('volume') + '<span>Speak</span>';
-        spk.addEventListener('click', () => { if (window.pillvynAi) window.pillvynAi.speak(m.text); });
-        const cp = document.createElement('button'); cp.title = 'Copy reply'; cp.innerHTML = svg('copy') + '<span>Copy</span>';
-        cp.addEventListener('click', () => { window.pillvyn.copy(m.text); flash('Copied reply'); });
-        const pin = document.createElement('button'); pin.title = 'Save to Quick Notes'; pin.innerHTML = svg('jot') + '<span>Pin</span>';
-        pin.addEventListener('click', () => { window.pillvyn.noteSave(null, m.text.slice(0, 600), 0); chime('tick'); flash('Saved to Notes'); });
-        bar.append(spk, cp, pin);
-        if (m.latencyMs) {
-          const lat = document.createElement('span'); lat.className = 'ai-lat dim';
-          lat.textContent = (m.latencyMs / 1000).toFixed(1) + 's';
-          bar.appendChild(lat);
-        }
-        row.appendChild(bar);
-      }
-      stackList.appendChild(row);
-    });
-  }
-
-  if (ai.mode === 'thinking' && ai.streamingText) {
-    const live = document.createElement('div'); live.className = 'row set ai-msg bot streaming';
-    const txt = document.createElement('div'); txt.id = 'ai-stream-txt'; txt.className = 'ai-msg-txt'; txt.dir = 'auto'; txt.textContent = ai.streamingText;
-    const caret = document.createElement('span'); caret.className = 'ai-caret';
-    live.append(txt, caret);
-    stackList.appendChild(live);
-  } else if (ai.mode === 'thinking' || ai.mode === 'transcribing') {
-    const busy = document.createElement('div'); busy.className = 'row set ai-msg bot ai-busy';
-    const statusTxt = ai.mode === 'transcribing'
-      ? 'Recognizing speech…'
-      : ai.activeTool
-        ? `Running ${ai.activeTool}…`
-        : 'Thinking with GapGPT Gemma 4…';
-    busy.innerHTML = `<span class="ai-dots"><i></i><i></i><i></i></span><span class="dim">${statusTxt}</span>`;
-    stackList.appendChild(busy);
-  }
-  stackList.scrollTop = stackList.scrollHeight;
 }
 
 // ------------------------------------------------------------ settings: categorized inline studio under the pill
@@ -2498,6 +2672,7 @@ function ensureSettingsHead() {
       st.settingsTab = id;
       renderStack();
       stackList.scrollTop = 0;
+      if (window.pillvynAi && window.pillvynAi.syncMicWant) window.pillvynAi.syncMicWant();
     });
     wrap.appendChild(bt);
   }
@@ -2584,9 +2759,9 @@ function renderSettings() {
       const meta = document.createElement('div'); meta.className = 'about-meta';
       const title = document.createElement('div'); title.className = 'about-title';
       const name = document.createElement('b'); name.textContent = s.appName || 'PILLVYN';
-      const ver = document.createElement('span'); ver.className = 'ver-pill'; ver.textContent = 'v' + (s.version || '4.0.0');
+      const ver = document.createElement('span'); ver.className = 'ver-pill'; ver.textContent = 'v' + (s.version || '4.1.0');
       title.append(name, ver);
-      const sub = document.createElement('div'); sub.className = 'about-sub'; sub.textContent = 'Dynamic Island + GapGPT Gemma 4 AI';
+      const sub = document.createElement('div'); sub.className = 'about-sub'; sub.textContent = 'Dynamic Island · 12 Studio Themes · Gemma 4 AI';
       meta.append(title, sub);
       card.append(ic, meta);
       stackList.appendChild(card);
@@ -2686,7 +2861,7 @@ function renderSettings() {
         if (key === 'tour') setStack(true, 'tour');
         else if (key === 'aiTestTts' && window.pillvynAi) {
           bt.textContent = 'Speaking…';
-          window.pillvynAi.speak('سلام! من پیلوین نسخه ۴ هستم، دستیار هوشمند شما. Hello! PILLVYN v4 Voice AI is ready.').then(() => { bt.textContent = a; });
+          window.pillvynAi.speak('سلام! من پیلوین نسخه ۴.۱ هستم، دستیار هوشمند شما. Hello! PILLVYN v4.1 Voice AI is ready.').then(() => { bt.textContent = a; });
         } else window.pillvyn.action(key);
       });
       row.appendChild(bt);
@@ -2712,7 +2887,7 @@ function renderSettings() {
 }
 // What PILLVYN can do: one row per feature, under the pill. A click on a row tries the thing itself.
 const TOUR = [
-  ['ai', 'PILLVYN v4 Voice AI', 'Say “Hello PILLVYN” · GapGPT Gemma 4 26B · 32 Windows & Island tools', 'ai', 'Ctrl Alt A'],
+  ['ai', 'PILLVYN v4.1 Voice AI', 'Say “Hello PILLVYN” · GapGPT Gemma 4 26B · 32 Windows & Island tools', 'ai', 'Ctrl Alt A'],
   ['note', 'Now playing', 'Play something: cover, title and controls appear here'],
   ['bell', 'Notifications', 'One line on the pill. Click it to open that chat', 'inbox'],
   ['link', 'Smart copy', 'Copy a link, a sum or a date, then click the line'],
@@ -2722,7 +2897,7 @@ const TOUR = [
   ['clipboard', 'Clipboard history', 'Everything you copied, with images and pins', 'clips'],
   ['key', 'Passwords', 'Makes one, asks what it is for, keeps it encrypted', 'vault'],
   ['timer', 'Timer', 'Stays in sight while it runs', 'timer'],
-  ['gear', 'Themes and settings', 'Liquid Glass, Frosted Pearl, Aurora, Solar & Settings Studio', 'settings'],
+  ['gear', '12 Studio Themes & Settings', 'Liquid Glass, Cyberpunk, Sakura Glass, Emerald Velvet & Holo Prism', 'settings'],
 ];
 function renderTour() {
   $('#stack-clear').classList.add('hidden');
@@ -2775,16 +2950,6 @@ const blink = () => emote('blink', 130);
   }
   setTimeout(faceLoop, 1700 + Math.random() * 3600);
 })();
-// the eyes and glass rim glint follow the cursor when it comes near
-window.pillvyn.onCursor(({ x, y }) => {
-  const dx = x - window.innerWidth / 2, dy = y - 26, d = Math.hypot(dx, dy);
-  const k = d < 420 && d > 1 ? Math.min(1, d / 120) : 0;
-  face.style.setProperty('--lx', (k ? dx / d * 2.4 * k : 0).toFixed(2) + 'px');
-  face.style.setProperty('--ly', (k ? dy / d * 1.6 * k : 0).toFixed(2) + 'px');
-  const r = island.getBoundingClientRect();
-  if (r.width > 0) island.style.setProperty('--mx', clamp(((x - r.left) / r.width) * 100, 0, 100).toFixed(1) + '%');
-});
-
 // ------------------------------------------------------------ boot
 let hinted = false, toured = false;
 const applySettings = (s) => {
@@ -2803,13 +2968,17 @@ const applySettings = (s) => {
   st.sounds = s.sounds !== false;
   syncSurfaceClasses();
   applyPal();
+  ensureFrame();
   document.body.classList.toggle('shimmer-off', !st.shimmer);
   if (s.netAlerts === false) { st.net = { online: true, vpn: '', proxy: false }; paintStatus(); }
   st.calendar = CALENDARS.includes(s.calendar) ? s.calendar : 'gregorian';
   st.face = ['eyes', 'clock', 'logo'].includes(s.face) ? s.face : 'eyes';
   st.settings = s; st.lastUser = s.lastUser || '';
   st.gen.len = Number(s.vaultLength) || 18; st.gen.symbols = s.vaultSymbols !== false;
-  if (st.stackOpen && st.stackKind === 'settings') { const y = stackList.scrollTop; renderStack(); stackList.scrollTop = y; }
+  if (st.stackOpen && st.stackKind === 'settings') {
+    const typingKey = document.activeElement && document.activeElement.id === 'ai-key-input';
+    if (!typingKey) { const y = stackList.scrollTop; renderStack(); stackList.scrollTop = y; }
+  }
   if (window.pillvynAi) window.pillvynAi.syncStandby();
   tick(); render();
   if (!s.toured && !toured) {        // the first start: say hello and offer the list of what it can do
@@ -2939,16 +3108,12 @@ window.pillvyn.onDownload((d) => {
 window.pillvyn.onSettings(applySettings);
 window.pillvyn.getSettings().then(applySettings);
 function refreshAiView() {
-  if (!st.stackOpen) return;
-  if (st.stackKind === 'ai' || (st.stackKind === 'settings' && st.settingsTab === 'ai')) {
-    if (document.activeElement && (document.activeElement.id === 'ai-key-input')) return;
-    const y = stackList.scrollTop;
-    renderStack();
-    if (st.stackKind === 'settings') stackList.scrollTop = y;
-  }
+  if (!st.stackOpen || !window.pillvynAi) return;
+  if (st.stackKind === 'ai') window.pillvynAi.patchPanel(false);
+  else if (st.stackKind === 'settings' && st.settingsTab === 'ai') window.pillvynAi.patchSettingsCard();
 }
 syncSurfaceClasses(); paintVol(); tick(); updateBadge(); paintStatus(); render();
 const recentNotifs = () => st.history.slice(0, 3).map((n) => `${n.app || ''}: ${n.title || n.body || ''}`.trim()).filter(Boolean).join(' | ') || 'none';
 const clearNotifs = () => { st.history = []; st.unseen = 0; updateBadge(); if (st.stackOpen && st.stackKind === 'notifs') renderStack(); };
-window.__pillvyn = { st, timer, showNotif, onNotif, onMedia, render, setStack, showHud, setShelf, quickNote, parseReminder, guessSite, emote, ask, tick, smart, calc, jalaliToGregorian, levels, triggerSheen, applySettings, chime, showTip, hideTip, extractCoverAccent, setArt, refreshAiView, recentNotifs, clearNotifs, fake: (v) => { st.fakeLevels = v; } };   // debug hooks
+window.__pillvyn = { st, timer, showNotif, onNotif, onMedia, render, setStack, showHud, setShelf, quickNote, parseReminder, guessSite, emote, ask, tick, smart, calc, jalaliToGregorian, levels, triggerSheen, applySettings, chime, showTip, hideTip, extractCoverAccent, setArt, refreshAiView, recentNotifs, clearNotifs, svg, setIcon, flash, holdKeys, ensureFrame, fake: (v) => { st.fakeLevels = v; ensureFrame(); } };   // debug hooks
 })();

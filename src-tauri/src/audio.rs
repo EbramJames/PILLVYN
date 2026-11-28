@@ -18,6 +18,57 @@ fn endpoint() -> windows::core::Result<IAudioEndpointVolume> {
             .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
     }
 }
+
+/// Cached COM volume endpoint monitor for the background polling thread (eliminates repeated
+/// `CoCreateInstance` + `Activate` allocations on every 400 ms poll while following output changes).
+pub struct VolMonitor {
+    enumerator: Option<IMMDeviceEnumerator>,
+    vol: Option<IAudioEndpointVolume>,
+    dev_id: String,
+    last_check: Instant,
+}
+
+impl VolMonitor {
+    pub fn new() -> Self {
+        Self {
+            enumerator: None,
+            vol: None,
+            dev_id: String::new(),
+            last_check: Instant::now() - Duration::from_secs(10),
+        }
+    }
+
+    pub fn read(&mut self) -> Option<(f32, bool)> {
+        unsafe {
+            if self.enumerator.is_none() {
+                self.enumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
+            }
+            let enumerator = self.enumerator.as_ref()?;
+            let need_refresh =
+                self.vol.is_none() || self.last_check.elapsed() > Duration::from_secs(4);
+            if need_refresh {
+                self.last_check = Instant::now();
+                if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+                    let id = dev.GetId().map(|p| sys::pwstr_take(p)).unwrap_or_default();
+                    if self.vol.is_none() || id != self.dev_id {
+                        self.vol = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok();
+                        self.dev_id = id;
+                    }
+                } else {
+                    self.vol = None;
+                }
+            }
+            let v = self.vol.as_ref()?;
+            match (v.GetMasterVolumeLevelScalar(), v.GetMute()) {
+                (Ok(lvl), Ok(m)) => Some((lvl, m.as_bool())),
+                _ => {
+                    self.vol = None;
+                    None
+                }
+            }
+        }
+    }
+}
 pub fn volume() -> Option<(f32, bool)> {
     unsafe {
         let v = endpoint().ok()?;
