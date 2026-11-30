@@ -28,6 +28,7 @@ const WHISPER_MODELS: [&str; 2] = ["small-q5", "base"];
 const STT_ENGINES: [&str; 3] = ["auto", "local", "cloud"];
 const STT_LANGS: [&str; 3] = ["auto", "fa", "en"];
 const AI_REASONING: [&str; 2] = ["fast", "deep"];
+const AI_VOICE_REPLY: [&str; 3] = ["voice-only", "always", "off"];
 const VOICES_FA: [&str; 2] = ["fa-IR-DilaraNeural", "fa-IR-FaridNeural"];
 const VOICES_EN: [&str; 8] = [
     "en-US-AvaMultilingualNeural",
@@ -77,7 +78,8 @@ fn defaults() -> Map<String, Value> {
         "shimmer": true,            // glass rim glint & state-change shimmer sweep
         "sounds": true,             // subtle UI micro-acoustic feedback chimes
         "aiWakeWord": true,         // continuous RNNoise + Silero VAD wake-word listener ("Hello PILLVYN")
-        "aiTtsAuto": true,          // automatically speak assistant replies via Edge TTS
+        "aiVoiceReply": "voice-only", // "voice-only" (text chat = text only, voice talk = speaks back) | "always" | "off"
+        "aiTtsAuto": true,          // legacy compatibility flag kept in sync with aiVoiceReply
         "aiFullAccess": true,       // allow full Windows system automation tools (PowerShell, apps, files, windows)
         "aiModel": "gapgpt-gemma-26b-a4b",
         "aiReasoning": "fast",      // "fast" (reasoning_effort=none) or "deep"
@@ -168,6 +170,15 @@ pub fn load() {
         }
         if map.get("aiTtsVoiceEn").and_then(Value::as_str) == Some("en-US-AvaNeural") {
             map.insert("aiTtsVoiceEn".into(), "en-US-AvaMultilingualNeural".into());
+            migrated = true;
+        }
+        // Seamless v4.2.0 voice-reply migration: text chat stays silent; voice talk speaks back
+        if !map.contains_key("aiVoiceReply") {
+            let legacy_on = map.get("aiTtsAuto") != Some(&Value::Bool(false));
+            map.insert(
+                "aiVoiceReply".into(),
+                (if legacy_on { "voice-only" } else { "off" }).into(),
+            );
             migrated = true;
         }
     }
@@ -284,6 +295,12 @@ pub fn apply(key: &str, value: &Value) {
         "aiReasoning" => {
             if let Some(v) = value.as_str().filter(|v| AI_REASONING.contains(v)) {
                 put(key, v.into());
+            }
+        }
+        "aiVoiceReply" => {
+            if let Some(v) = value.as_str().filter(|v| AI_VOICE_REPLY.contains(v)) {
+                put(key, v.into());
+                put("aiTtsAuto", (v != "off").into());
             }
         }
         "aiTtsVoiceFa" => {
@@ -415,6 +432,10 @@ mod tests {
             Some("small-q5")
         );
         assert_eq!(d.get("aiReasoning").and_then(Value::as_str), Some("fast"));
+        assert_eq!(
+            d.get("aiVoiceReply").and_then(Value::as_str),
+            Some("voice-only")
+        );
         assert_eq!(d.get("aiSttLang").and_then(Value::as_str), Some("auto"));
         assert_eq!(d.get("aiTtsRate").and_then(Value::as_i64), Some(8));
         assert_eq!(

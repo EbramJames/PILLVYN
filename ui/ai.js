@@ -42,6 +42,7 @@ const state = {
   inSpeech: false,
   settingsReady: false,
   lastUserPrompt: '',
+  voiceTurnActive: false, // true when the current turn came from Voice (triggers live streaming TTS!)
 };
 
 let msgSeq = 0;
@@ -51,6 +52,18 @@ let lastMicSent = '';
 let streamRaf = 0;
 let meterRaf = 0;
 let meterEls = { mic: null, vad: null, state: null };
+
+// Live streaming TTS pipeline state (starts speaking sentence 1 WHILE GapGPT is still generating sentence 2!)
+let streamVoice = {
+  active: false,
+  gen: 0,
+  spokenLen: 0,
+  queue: [],     // [{ text, promise }]
+  playing: false,
+  done: false,
+  finishResolve: null,
+  spokeAny: false,
+};
 
 // ------------------------------------------------------------ Off-Main-Thread DSP Web Worker
 let worker = null;
@@ -349,7 +362,7 @@ async function handleFinishedUtterance(wavB64, wasStandby) {
         return;
       }
       const pv = window.__pillvyn;
-      if (pv) { pv.triggerSheen(); pv.chime('notif'); }
+      if (pv) { pv.triggerSheen(); pv.chime('wake'); }
       const cmd = (stt.wakeCommand || '').trim();
       state.active = true;
       if (pv) {
@@ -360,7 +373,8 @@ async function handleFinishedUtterance(wavB64, wasStandby) {
       if (cmd.length >= 2) {
         await sendText(cmd, { fromVoice: true });
       } else {
-        setMode('listening', 'Yes? Speak Persian or English…');
+        const isFa = stt.language === 'fa' || /[\u0600-\u06FF]/.test(spoken);
+        setMode('listening', isFa ? 'جانم؟ بگو گوش می‌دم…' : 'Yes? I’m listening…');
         armListenTimeout(10000);
       }
       return;
@@ -381,7 +395,19 @@ async function handleFinishedUtterance(wavB64, wasStandby) {
   }
 }
 
-function liveClientContext() {
+function shouldSpeakReply(opts = {}) {
+  if (opts.speak === true) return true;
+  if (opts.speak === false) return false;
+  const pv = window.__pillvyn;
+  const s = (pv && pv.st && pv.st.settings) || {};
+  const policy = s.aiVoiceReply || (s.aiTtsAuto === false ? 'off' : 'voice-only');
+  if (policy === 'off') return false;
+  if (policy === 'always') return true;
+  // Default 'voice-only': text chat NEVER talks aloud; voice calls ALWAYS speak back!
+  return !!opts.fromVoice;
+}
+
+function liveClientContext(inputMode) {
   const pv = window.__pillvyn;
   const d = new Date();
   const time = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
@@ -398,12 +424,118 @@ function liveClientContext() {
   const n = pv && pv.st && pv.st.net;
   const net = n ? (!n.online ? 'offline' : n.vpn ? 'VPN: ' + n.vpn : n.proxy ? 'proxy' : 'online') : 'online';
   const hist = (pv && typeof pv.recentNotifs === 'function') ? pv.recentNotifs() : '';
-  return { time, date, media, timer, net, notifs: hist };
+  return { time, date, media, timer, net, notifs: hist, inputMode: inputMode || 'text' };
+}
+
+function startStreamVoicePipeline() {
+  stopSpeaking();
+  streamVoice = {
+    active: true,
+    gen: speakGen,
+    spokenLen: 0,
+    queue: [],
+    playing: false,
+    done: false,
+    finishResolve: null,
+    spokeAny: false,
+  };
+}
+
+function enqueueStreamSentence(sentence) {
+  const clean = String(sentence || '').trim();
+  if (!clean || !streamVoice.active || streamVoice.gen !== speakGen) return;
+  const pv = window.__pillvyn;
+  const s = (pv && pv.st && pv.st.settings) || {};
+  const vol = Number.isFinite(Number(s.aiTtsVolume)) ? Number(s.aiTtsVolume) : 90;
+  const rate = Number.isFinite(Number(s.aiTtsRate)) ? Number(s.aiTtsRate) : 8;
+  const promise = window.pillvyn.aiTts(clean, null, rate, vol);
+  streamVoice.queue.push({ text: clean, promise, vol });
+  drainStreamVoiceQueue();
+}
+
+async function drainStreamVoiceQueue() {
+  if (streamVoice.playing) return;
+  streamVoice.playing = true;
+  const myGen = streamVoice.gen;
+  try {
+    while (streamVoice.active && myGen === speakGen && streamVoice.queue.length) {
+      const item = streamVoice.queue.shift();
+      const res = await item.promise;
+      if (!streamVoice.active || myGen !== speakGen) break;
+      if (res && res.ok && res.audioB64) {
+        streamVoice.spokeAny = true;
+        if (state.mode !== 'speaking') setMode('speaking', item.text);
+        await playB64Audio(res.audioB64, res.mime, item.vol, myGen);
+      }
+    }
+  } finally {
+    streamVoice.playing = false;
+    if (streamVoice.done && !streamVoice.queue.length) {
+      streamVoice.active = false;
+      if (myGen === speakGen && state.mode === 'speaking') {
+        setMode(wantStandby() ? 'standby' : 'idle', state.pillText);
+      }
+      if (streamVoice.finishResolve) {
+        const r = streamVoice.finishResolve;
+        streamVoice.finishResolve = null;
+        r(streamVoice.spokeAny && myGen === speakGen);
+      }
+    }
+  }
+}
+
+function feedStreamVoiceDelta(fullText) {
+  if (!streamVoice.active || streamVoice.gen !== speakGen) return;
+  // Handle tool-call round resets where a fresh assistant stream starts shorter than previous buffer
+  if (fullText.length < streamVoice.spokenLen) streamVoice.spokenLen = 0;
+  const rem = fullText.slice(streamVoice.spokenLen);
+  // Require whitespace after ASCII . ! ? so filenames ("settings.json") or versions ("v4.2") never split mid-token
+  const re = /([.!?؟。！？।]+\s+|[\u061f\u3002\uff01\uff1f\u0964]+|\n+)/g;
+  let m;
+  let lastEnd = 0;
+  while ((m = re.exec(rem)) !== null) {
+    const end = m.index + m[0].length;
+    const prefix = fullText.slice(0, streamVoice.spokenLen + end);
+    // Never enqueue mid-code-block text
+    if (((prefix.match(/```/g) || []).length % 2) === 1) continue;
+    const candidate = rem.slice(lastEnd, end).trim();
+    if (candidate.length >= 16) {
+      enqueueStreamSentence(candidate);
+      lastEnd = end;
+    }
+  }
+  if (lastEnd > 0) streamVoice.spokenLen += lastEnd;
+}
+
+function finishStreamVoice(fullReply) {
+  return new Promise((resolve) => {
+    if (!streamVoice.active || streamVoice.gen !== speakGen) {
+      resolve(false);
+      return;
+    }
+    const tail = String(fullReply || '').slice(streamVoice.spokenLen).trim();
+    if (tail) {
+      const pieces = splitSentences(tail);
+      for (const p of pieces) enqueueStreamSentence(p);
+      streamVoice.spokenLen = String(fullReply || '').length;
+    }
+    streamVoice.done = true;
+    if (!streamVoice.playing && !streamVoice.queue.length) {
+      streamVoice.active = false;
+      const ok = streamVoice.spokeAny && streamVoice.gen === speakGen;
+      if (state.mode === 'speaking') setMode(wantStandby() ? 'standby' : 'idle', fullReply || 'Done');
+      resolve(ok);
+    } else {
+      streamVoice.finishResolve = resolve;
+      drainStreamVoiceQueue();
+    }
+  });
 }
 
 function cancelGeneration() {
   if (state.mode === 'thinking' || state.mode === 'transcribing') {
     turnGen++;
+    state.voiceTurnActive = false;
     window.pillvyn.aiCancel();
     const partial = state.streamingText.trim();
     state.streamingText = '';
@@ -428,12 +560,18 @@ async function sendText(raw, opts = {}) {
   stopAll();
   clearTimeout(state.listenTimeout);
   const myTurn = ++turnGen;
+  const wantVoiceOut = shouldSpeakReply(opts);
 
   state.active = true;
+  state.voiceTurnActive = wantVoiceOut;
   state.lastUserPrompt = text;
   state.activeTool = '';
   state.liveTools = [];
   state.streamingText = '';
+
+  if (wantVoiceOut) {
+    startStreamVoicePipeline();
+  }
 
   const pv = window.__pillvyn;
   if (pv) {
@@ -442,13 +580,13 @@ async function sendText(raw, opts = {}) {
     pv.render();
   }
 
-  state.messages.push({ id: ++msgSeq, role: 'user', text, ts: Date.now() });
+  state.messages.push({ id: ++msgSeq, role: 'user', text, fromVoice: !!opts.fromVoice, ts: Date.now() });
   if (state.messages.length > 48) state.messages.shift();
   setMode('thinking', text);
   patchPanel(true);
 
   const t0 = performance.now();
-  const res = await window.pillvyn.aiChat(text, liveClientContext());
+  const res = await window.pillvyn.aiChat(text, liveClientContext(opts.fromVoice ? 'voice' : 'text'));
   if (myTurn !== turnGen) return { ok: false, cancelled: true };
 
   const latencyMs = Number(res && res.ms) || Math.round(performance.now() - t0);
@@ -457,12 +595,16 @@ async function sendText(raw, opts = {}) {
   state.streamingText = '';
 
   if (res && res.cancelled) {
+    state.voiceTurnActive = false;
+    stopSpeaking();
     setMode(wantStandby() ? 'standby' : 'idle', 'Stopped');
     patchPanel(false);
     return res;
   }
 
   if (!res || !res.ok) {
+    state.voiceTurnActive = false;
+    stopSpeaking();
     const err = (res && res.error) || 'Could not reach GapGPT';
     state.messages.push({ id: ++msgSeq, role: 'error', text: err, ts: Date.now() });
     setMode(wantStandby() ? 'standby' : 'idle', err);
@@ -482,21 +624,32 @@ async function sendText(raw, opts = {}) {
   });
   if (state.messages.length > 48) state.messages.shift();
 
-  const autoSpeak = !pv || pv.st.settings.aiTtsAuto !== false;
   let spokeCleanly = false;
-  if (reply && (opts.speak || autoSpeak)) {
-    const tRes = await speak(reply);
-    spokeCleanly = !!(tRes && tRes.ok && !tRes.cancelled);
+  if (reply && wantVoiceOut) {
+    // Finish any remaining tail after real-time sentence-1 streaming TTS!
+    if (streamVoice.active) {
+      patchPanel(true);
+      spokeCleanly = await finishStreamVoice(reply);
+    } else {
+      const tRes = await speak(reply);
+      spokeCleanly = !!(tRes && tRes.ok && !tRes.cancelled);
+    }
+    if (myTurn === turnGen && state.mode !== 'listening') {
+      setMode(wantStandby() ? 'standby' : 'idle', reply || 'Done');
+    }
   } else {
+    // Text chat -> strictly silent text-only reply!
+    stopSpeaking();
     setMode(wantStandby() ? 'standby' : 'idle', reply || 'Done');
   }
+  state.voiceTurnActive = false;
   patchPanel(true);
 
   // Natural conversational follow-up after voice interaction
   if (myTurn === turnGen && opts.fromVoice && spokeCleanly && state.active && state.status.voiceReady && !state.micMissing) {
     workerSetMode('listening');
     setMode('listening', 'Listening for follow-up…');
-    armListenTimeout(7000);
+    armListenTimeout(7500);
   }
   return res;
 }
@@ -506,7 +659,7 @@ function regenerateLast() {
   sendText(state.lastUserPrompt);
 }
 
-// ------------------------------------------------------------ Sentence-by-Sentence Streaming Edge TTS
+// ------------------------------------------------------------ All-Language Sentence-by-Sentence Streaming Edge TTS
 function splitSentences(raw) {
   const cleaned = String(raw || '')
     .replace(/```[\s\S]*?```/g, ' ')
@@ -517,16 +670,15 @@ function splitSentences(raw) {
     .trim();
   if (!cleaned) return [];
 
-  const isFa = (s) => /[\u0600-\u06FF]/.test(s);
-  const parts = cleaned.split(/(?<=[.!?؟])\s+|\n+/).map((s) => s.trim()).filter(Boolean);
+  // Supports sentence terminators across ALL scripts (Latin, Persian/Arabic, CJK, Devanagari)
+  const parts = cleaned.split(/(?<=[.!?؟。！？।])\s+|\n+/).map((s) => s.trim()).filter(Boolean);
   const chunks = [];
   for (const p of parts) {
     const prev = chunks.length ? chunks[chunks.length - 1] : '';
-    const sameScript = chunks.length && (isFa(prev) === isFa(p));
-    if (sameScript && (prev.length < 24 || p.length < 22) && prev.length + p.length < 240) {
+    if (chunks.length && (prev.length < 22 || p.length < 20) && prev.length + p.length < 240) {
       chunks[chunks.length - 1] += ' ' + p;
     } else if (p.length > 260) {
-      const subs = p.split(/(?<=[,،;؛:])\s+/);
+      const subs = p.split(/(?<=[,،;؛:、])\s*/);
       let acc = '';
       for (const sub of subs) {
         if (acc && acc.length + sub.length > 220) { chunks.push(acc.trim()); acc = sub; }
@@ -542,6 +694,14 @@ function splitSentences(raw) {
 
 function stopSpeaking() {
   speakGen++;
+  streamVoice.active = false;
+  streamVoice.queue = [];
+  streamVoice.done = true;
+  if (streamVoice.finishResolve) {
+    const r = streamVoice.finishResolve;
+    streamVoice.finishResolve = null;
+    r(false);
+  }
   if (state.audio) {
     try {
       state.audio.onended = null;
@@ -748,15 +908,15 @@ function statusDescriptor() {
   if (state.install && !state.install.done) {
     return { cls: 'warn', text: `${state.install.step || 'Installing…'} (${state.install.pct || 0}%)` };
   }
-  if (state.mode === 'listening') return { cls: 'live', text: state.inSpeech ? 'Hearing speech…' : 'Listening — speak Persian or English' };
+  if (state.mode === 'listening') return { cls: 'live', text: state.inSpeech ? 'Hearing speech…' : 'Listening — speak any language' };
   if (state.mode === 'transcribing') return { cls: 'live', text: 'Recognizing speech…' };
   if (state.mode === 'thinking') {
     return { cls: 'busy', text: state.activeTool ? `Running ${state.activeTool}…` : state.streamingText ? 'Streaming response…' : 'Gemma 4 thinking…' };
   }
-  if (state.mode === 'speaking') return { cls: 'live', text: 'Speaking with Edge Neural TTS' };
+  if (state.mode === 'speaking') return { cls: 'live', text: 'Speaking · Multilingual Neural Voice' };
   if (state.micMissing) return { cls: 'soft', text: `${modelShort} · Text chat ready (no mic detected)` };
-  if (state.mode === 'standby') return { cls: 'ok', text: `${modelShort} · Wake ready (“Hello PILLVYN”)` };
-  return { cls: 'ok', text: `${modelShort} · Ready · 32 Windows & Island tools` };
+  if (state.mode === 'standby') return { cls: 'ok', text: `${modelShort} · Wake ready · All languages` };
+  return { cls: 'ok', text: `${modelShort} · Ready · Text chat silent, Voice speaks` };
 }
 
 function patchStatusBar() {
@@ -773,6 +933,13 @@ function createMessageEl(m, isLastAssistant) {
   const row = document.createElement('div');
   row.className = 'row set ai-msg ' + (m.role === 'user' ? 'user' : m.role === 'error' ? 'err' : 'bot');
   row.dataset.mid = String(m.id);
+
+  if (m.role === 'user' && m.fromVoice) {
+    const vtag = document.createElement('div');
+    vtag.className = 'ai-voice-tag';
+    vtag.innerHTML = svgIcon('mic') + '<span>Voice</span>';
+    row.appendChild(vtag);
+  }
 
   if (m.tools && m.tools.length) {
     const tb = document.createElement('div');
@@ -865,19 +1032,19 @@ function mountPanel(stackList) {
   const hdr = document.createElement('div');
   hdr.className = 'ai-welcome-hdr';
   const hb = document.createElement('b');
-  hb.textContent = 'PILLVYN v4.1 Intelligence';
+  hb.textContent = 'PILLVYN v4.2 Intelligence';
   const hsub = document.createElement('span');
   hsub.className = 'dim';
-  hsub.textContent = 'GapGPT Gemma 4 26B · 32 Windows & Island Tools · Auto FA/EN';
+  hsub.textContent = 'All Languages & Mixed Speech · Chat = Text Only · Voice = Live Speech';
   hdr.append(hb, hsub);
 
   const chips = document.createElement('div');
   chips.className = 'ai-prompts';
   [
     'Check my RAM, CPU & battery',
-    'سلام پیلوین! تایمر ۵ دقیقه بذار و تم رو سایبرپانک کن',
+    'سلام پیلوین! open Chrome و تایمر ۵ دقیقه بذار',
     'Generate a strong password & open Notes',
-    'Switch theme to Sakura Glass',
+    'Switch theme to Holo Prism',
   ].forEach((prompt) => {
     const bt = document.createElement('button');
     bt.type = 'button';
@@ -962,10 +1129,10 @@ function patchPanel(forceScroll) {
     });
   }
 
-  // Live streaming / tool / thinking card
+  // Live streaming / tool / thinking card (also stays visible while sentence 1 speaks mid-stream!)
   const live = $('#ai-live-card');
   if (live) {
-    const showLive = state.mode === 'thinking' || state.mode === 'transcribing';
+    const showLive = state.mode === 'thinking' || state.mode === 'transcribing' || (state.mode === 'speaking' && !!state.streamingText);
     live.classList.toggle('hidden', !showLive);
     if (showLive) {
       const lt = $('#ai-live-tools');
@@ -1065,8 +1232,8 @@ async function startListening() {
   }
   const w = ensureWorker();
   if (w) w.postMessage({ type: 'reset' });
-  setMode('listening', 'Listening… speak Persian or English');
-  if (pv) { pv.triggerSheen(); pv.chime('tick'); }
+  setMode('listening', 'Listening… speak any language');
+  if (pv) { pv.triggerSheen(); pv.chime('wake'); }
   armListenTimeout(10000);
 }
 
@@ -1220,9 +1387,13 @@ window.pillvyn.onAiTool((t) => {
 
 window.pillvyn.onAiStream((ev) => {
   if (!ev || typeof ev.text !== 'string') return;
-  if (state.mode !== 'thinking') return;
+  if (state.mode !== 'thinking' && state.mode !== 'speaking') return;
   state.streamingText = ev.text;
   state.activeTool = '';
+  // Real-time streaming voice: start speaking completed sentences immediately during voice calls!
+  if (state.voiceTurnActive && streamVoice.active) {
+    feedStreamVoiceDelta(ev.text);
+  }
   if (!streamRaf) {
     streamRaf = requestAnimationFrame(() => {
       streamRaf = 0;
@@ -1311,6 +1482,7 @@ window.pillvynAi = {
   patchSettingsCard,
   renderRichMarkdown,
   splitSentences,
+  shouldSpeakReply,
   encodeWav16k,
   syncMicWant,
   syncStandby() {

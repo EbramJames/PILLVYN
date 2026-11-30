@@ -40,10 +40,10 @@ let vadProb = 0;
 let noiseFloor = 0.015;
 let lastMeterAt = 0;
 
-// Utterance endpointing (32 ms @ 16 kHz frames)
+// Utterance endpointing (32 ms @ 16 kHz frames) — tuned for snappy wake & natural turn-taking
 const PREROLL_FRAMES = 16;     // 512 ms pre-roll so leading syllables are never clipped
-const VAD_START_THRESH = 0.40;
-const VAD_CONT_THRESH = 0.24;
+const VAD_START_THRESH = 0.36;
+const VAD_CONT_THRESH = 0.22;
 const preRoll = [];
 let inSpeech = false;
 let speechChunks = [];
@@ -254,8 +254,8 @@ async function drainVad() {
       emitMeter(false);
 
       const isStandby = mode === 'standby';
-      const endSilFrames = isStandby ? 14 : 21; // ~448 ms snappy wake / ~672 ms full sentence
-      const maxFrames = isStandby ? 210 : 620;  // ~6.7s wake+cmd / ~20s full prompt
+      const endSilFrames = isStandby ? 10 : 15; // ~320 ms snappy wake / ~480 ms fluid conversation
+      const maxFrames = isStandby ? 185 : 620;  // ~5.9s wake+cmd / ~20s full prompt
 
       if (!inSpeech) {
         preRoll.push(frame);
@@ -279,7 +279,7 @@ async function drainVad() {
         }
         if (silenceFrames >= endSilFrames || speechChunks.length >= maxFrames) {
           const captured = speechChunks;
-          const valid = speechFrames >= 6; // >= 192 ms real voiced speech
+          const valid = speechFrames >= 5; // >= 160 ms real voiced speech
           resetBuffers();
           if (valid) {
             const prepared = prepareSpeechChunks(captured);

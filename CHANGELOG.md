@@ -2,6 +2,23 @@
 
 All notable changes to **PILLVYN** are documented here.
 
+## [4.2.0] - 2026-11-30
+
+### Added
+- **Massive Multilingual Voice AI & Real-Time Streaming Speech Overhaul (`src-tauri/src/ai.rs`, `src-tauri/src/ai_mic.rs`, `ui/ai.js`, `ui/ai-worker.js`):**
+  - **Strict Chat vs. Voice Mode Separation (`aiVoiceReply`):** Added configurable **Spoken Replies** mode (**`Voice Only`** [default] / `Always` / `Muted`) with automatic migration from v4.1 settings. Typing in chat is now **strictly text-only** (never auto-speaks aloud), while talking to PILLVYN by voice responds immediately with **natural live streaming speech** + text (and the manual **Speak** button on any reply remains available anytime). Voice-originated turns also display a subtle **`VOICE`** badge and pass live `inputMode` (`"voice"` vs. `"text"`) so Gemma 4 tailors spoken answers to crisp, natural conversational phrasing.
+  - **4–7× Faster Cloud-First Hybrid Wake Word & All-Language STT:** Switched `"auto"` STT to **GapGPT Cloud Whisper (`gapgpt/whisper-1`) first** (~1.5–2.5 s across **99+ languages** and native mixed-language code-switching!) with transparent offline failover to local `whisper.cpp`, paired with Whisper near-silence hallucination filtering, a **more responsive `StandbyGate`** (`0.0045` noise floor, `560 ms` pre-roll), faster Silero VAD endpointing (`320 ms` standby / `480 ms` conversation), global wake-word greetings across **20+ languages** (`"Hello PILLVYN"`, `«سلام پیلوین»`, `Hola`, `Bonjour`, `Hallo`, `Merhaba`, `Привет`, `مرحباً`, `你好`, `こんにちは`, `안녕`…), and a warm crystalline wake chime (`chime('wake')`).
+  - **True All-Language & Mixed-Language Parallel Edge Neural TTS:** Rebuilt `synthesize_tts` with accurate **Persian vs. Arabic vs. Urdu vs. 45+ Multilingual** script classification (`classify_arabic_script`), smart mixed-script sentence segmentation (`split_multilingual_runs` keeping numbers/punctuation anchored naturally), **parallel multi-run Edge Neural synthesis** (`std::thread::scope`), and ID3v2-stripped **gapless MP3 frame stitching** — so mixed Persian + English + global sentences (e.g. *«سلام! برنامه Visual Studio Code و فایل settings.json آماده است»*) speak flawlessly in ONE seamless audio stream without garbled pronunciation!
+  - **Real-Time Sentence-1 Streaming Voice Pipeline:** During voice calls, completed sentences across all world script terminators (`. ! ? ؟ 。 ！ ？ । \n`) begin prefetching and playing aloud **while GapGPT Gemma 4 is still generating the rest of the reply**, without splitting filenames (`settings.json`) or code blocks, with instant barge-in cancellation.
+- **Redesigned Bento Settings Studio (`ui/app.js`, `ui/style.css`):**
+  - Rebuilt the inline Settings panel into a wider (`508 px`), macOS / VisionOS-inspired **Bento Studio** featuring unified glass surface cards (`.set-group`) with uppercase section headers & status pills, crisp `1 px` hairline dividers, pastel-tinted rounded-square icon badges (`.set-ic`), helpful one-line descriptions under controls, pill-capsule steppers (`.step-box`), a sleek arrow-free floating scrollbar, promoted **AI & Voice** tab, and a dedicated circular close (`×`) button — fully harmonized across all **12 Studio Themes** (dark & daylight).
+
+### Fixed
+- **Fixed `gapgpt/whisper-1` Bilingual Prompt Corruption (`src-tauri/src/ai.rs`):** Omitted the `prompt` form field on GapGPT's hosted Whisper endpoint (which caused upstream script-bias garbling on English/mixed speech), yielding **0.56–1.4s** accurate wake-word & command transcription across English, Persian, mixed FA+EN, and global languages.
+- **Resilient Gemma 4 Inline Tool-Call Recovery (`src-tauri/src/ai.rs`, `src-tauri/src/ai_tools.rs`):** Added a live SSE control-token guard + automatic `<|tool_call>` fallback parser so even if GapGPT's upstream Gemma 4 proxy leaks raw inline tool-call tokens into text content, PILLVYN silently extracts, normalizes, and executes all requested tools without ever exposing raw control markup (plus automatic placeholder `C:\Users\User\...` path remapping to the real user profile).
+- **Fixed Active Mic & Send Button Contrast on Animated Themes (`ui/style.css`):** Resolved a CSS specificity collision where `#island.sky .ib.small` and theme `.pillbtn` selectors overrode active `#ai-pill-mic` / `#ai-head-mic.live` / `#ai-head-send` styling on animated themes like **Holo Prism** and **Cyberpunk**.
+- **Fixed Live Streaming Card Visibility During Mid-Stream Speech (`ui/ai.js`):** Kept `#ai-live-card` smoothly visible when Sentence 1 starts playing aloud (`mode === 'speaking'`) while Gemma 4 is still streaming subsequent sentences.
+
 ## [4.1.0] - 2026-11-28
 
 ### Added

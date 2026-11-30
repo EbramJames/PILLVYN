@@ -296,6 +296,9 @@ function chime(kind) {
     };
     if (kind === 'tick') {
       tone(920, 0, 0.042, 0.026, 'sine', 1240);
+    } else if (kind === 'wake') {
+      tone(659.25, 0, 0.11, 0.042, 'sine', 880);
+      tone(1046.5, 0.065, 0.17, 0.036, 'triangle', 1318.5);
     } else if (kind === 'notif') {
       tone(784, 0, 0.17, 0.036, 'sine');
       tone(1174.7, 0.045, 0.22, 0.028, 'triangle');
@@ -629,6 +632,8 @@ function setStack(open, kind) {
   st.stackOpen = open;
   if (open) st.stackKind = kind;
   stackEl.classList.toggle('open', open);
+  stackEl.classList.toggle('settings-open', open && st.stackKind === 'settings');
+  stackEl.classList.toggle('ai-open', open && st.stackKind === 'ai');
   $('#t-inbox').classList.toggle('active', open && st.stackKind === 'notifs');
   $('#t-shelf').classList.toggle('active', open && st.stackKind === 'files');
   $('#t-clips').classList.toggle('active', open && st.stackKind === 'clips');
@@ -2515,23 +2520,27 @@ function buildAiEngineCard() {
   const stt = ai.status || {};
   const card = document.createElement('div'); card.id = 'ai-engine-card'; card.className = 'row set ai-card'; card.style.setProperty('--i', 0);
   const top = document.createElement('div'); top.className = 'ai-card-top';
-  const title = document.createElement('b'); title.textContent = 'PILLVYN v4.1 Voice Pipeline';
+  const titleWrap = document.createElement('div'); titleWrap.className = 'ai-card-ttl';
+  const title = document.createElement('b'); title.textContent = 'PILLVYN v4.2 Voice Engine';
+  const mdlSub = document.createElement('span'); mdlSub.className = 'ai-model-tag'; mdlSub.textContent = (stt.model || 'gapgpt-gemma-26b-a4b').replace(/^gapgpt-/, '');
+  titleWrap.append(title, mdlSub);
   const badge = document.createElement('span');
   const fullLocal = !!(stt.localReady || (stt.rnnoise && stt.silero && stt.whisperBin && stt.whisperModel));
   badge.className = 'ai-state-pill' + (fullLocal || stt.voiceReady ? ' ok' : '');
   badge.textContent = stt.installing || (ai.install && !ai.install.done)
     ? 'Installing…'
-    : fullLocal ? 'Local + Cloud Ready'
-    : stt.voiceReady ? 'Cloud Active'
+    : fullLocal ? 'Cloud + Local Ready'
+    : stt.voiceReady ? 'Cloud Fast Ready'
     : 'Setup needed';
-  top.append(title, badge);
+  top.append(titleWrap, badge);
 
   const pills = document.createElement('div'); pills.className = 'ai-pills';
   [
-    ['RNNoise Worker', stt.rnnoise],
+    ['RNNoise DSP', stt.rnnoise],
     ['Silero VAD', stt.silero],
-    ['whisper.cpp', stt.whisperBin],
-    [stt.modelId === 'small-q5' ? 'Small-Q5 FA+EN' : 'Base FA+EN', stt.whisperModel],
+    ['99+ Lang STT', stt.voiceReady || stt.whisperBin],
+    ['Edge Multilingual', true],
+    [stt.modelId === 'small-q5' ? 'Offline Small-Q5' : 'Offline Base', stt.whisperBin && stt.whisperModel],
   ].forEach(([name, ok]) => {
     const sp = document.createElement('span');
     sp.className = 'ai-chip' + (ok ? ' ok' : '');
@@ -2571,7 +2580,7 @@ function buildAiEngineCard() {
 
   const acts = document.createElement('div'); acts.className = 'ai-card-acts';
   const dlBtn = document.createElement('button'); dlBtn.className = 'go' + (fullLocal ? '' : ' solid');
-  dlBtn.textContent = fullLocal ? 'Verify / Re-sync Local' : 'Download Local Engine';
+  dlBtn.textContent = fullLocal ? 'Verify Offline STT' : 'Add Offline Whisper Backup';
   dlBtn.disabled = !!(stt.installing || (ai.install && !ai.install.done));
   dlBtn.addEventListener('click', () => { if (window.pillvynAi) window.pillvynAi.install(st.settings.aiWhisperModel || 'small-q5'); });
   acts.appendChild(dlBtn);
@@ -2589,68 +2598,116 @@ function renderAi() {
   }
 }
 
-// ------------------------------------------------------------ settings: categorized inline studio under the pill
+// ------------------------------------------------------------ settings: categorized Bento Studio under the pill (v4.2)
 const SETTINGS_TABS = [
   ['appearance', 'palette', 'Style'],
+  ['ai', 'ai', 'AI & Voice'],
   ['behavior', 'sliders', 'Behavior'],
   ['features', 'sparkles', 'Tools'],
-  ['ai', 'ai', 'AI'],
   ['about', 'info', 'About'],
 ];
-const SETTINGS_SECTIONS = {
+const SETTINGS_GROUPS = {
   appearance: [
-    ['themes', 'skin', 'Theme', SKIN_ORDER],
-    ['seg', 'face', 'Resting pill shows', [['eyes', 'Eyes'], ['clock', 'Clock'], ['logo', 'Logo']]],
-    ['toggle', 'musicReact', 'Theme reacts to music'],
-    ['toggle', 'shimmer', 'Glass shimmer & rim glow'],
-    ['toggle', 'visuals', 'Night sky with music (Obsidian)'],
-  ],
-  behavior: [
-    ['sec', 'Startup & Position'],
-    ['toggle', 'autoStart', 'Start with Windows'],
-    ['step', 'topOffset', 'Distance from screen top', 0, 24, 'px', 2],
-    ['seg', 'calendar', 'Date', [['gregorian', 'Greg.'], ['shamsi', 'Shamsi'], ['shamsi-fa', 'شمسی'], ['both', 'Both']]],
-    ['sec', 'Visibility, Audio & Alerts'],
-    ['toggle', 'autoHide', 'Hide while a window is underneath'],
-    ['toggle', 'hideVideo', 'Stay out of the way for videos'],
-    ['toggle', 'sounds', 'Subtle UI sound effects'],
-    ['step', 'notifSeconds', 'Notification stays for', 2, 15, 's', 1],
-    ['button', 'dnd', "Hide Windows' own banners", 'Open'],
-  ],
-  features: [
-    ['sec', 'Clipboard & Files'],
-    ['toggle', 'copyPreview', 'Show what was copied'],
-    ['toggle', 'smartCopy', 'Smart copy: links, sums, dates'],
-    ['toggle', 'clipHistory', 'Clipboard history'],
-    ['toggle', 'shelf', 'File shelf'],
-    ['toggle', 'downloadAlerts', 'Finished downloads'],
-    ['sec', 'System & Shortcuts'],
-    ['toggle', 'deviceAlerts', 'Charger and Bluetooth'],
-    ['toggle', 'netAlerts', 'Internet and VPN changes'],
-    ['toggle', 'sensorDot', 'Microphone / camera in use'],
-    ['toggle', 'noteHotkey', 'Ctrl+Alt+N note · T grab · A AI'],
+    { kind: 'themes', key: 'skin', label: 'Studio Themes', badge: '12 Themes', list: SKIN_ORDER },
+    {
+      title: 'Island Surface & Motion',
+      badge: 'Visuals',
+      items: [
+        { type: 'seg', key: 'face', label: 'Resting pill', sub: 'Shown when idle', icon: 'eye', tint: 'violet', opts: [['eyes', 'Eyes'], ['clock', 'Clock'], ['logo', 'Logo']] },
+        { type: 'toggle', key: 'musicReact', label: 'React to music', sub: 'Tint the island from album art', icon: 'note', tint: 'rose' },
+        { type: 'toggle', key: 'shimmer', label: 'Glass shimmer', sub: 'Specular sheen & cursor rim glow', icon: 'sparkles', tint: 'cyan' },
+        { type: 'toggle', key: 'visuals', label: 'Night sky visuals', sub: 'Ambient starlight in Obsidian theme', icon: 'palette', tint: 'blue' },
+      ],
+    },
   ],
   ai: [
-    ['aiEngineCard'],
-    ['sec', 'GapGPT Gemma 4 & Full Control'],
-    ['toggle', 'aiWakeWord', 'Wake word (“Hello PILLVYN” / «سلام پیلوین»)'],
-    ['toggle', 'aiFullAccess', 'Full Windows & Island access (32 tools)'],
-    ['seg', 'aiReasoning', 'Response speed', [['fast', 'Fast'], ['deep', 'Deep']]],
-    ['seg', 'aiSttEngine', 'Voice recognition', [['auto', 'Auto'], ['local', 'Local'], ['cloud', 'Cloud']]],
-    ['seg', 'aiSttLang', 'Speech language', [['auto', 'Auto'], ['fa', 'فارسی'], ['en', 'English']]],
-    ['seg', 'aiWhisperModel', 'Local Whisper model', [['small-q5', 'Small Q5 (190M)'], ['base', 'Base (148M)']]],
-    ['aiKeyRow'],
-    ['sec', 'Edge Neural TTS (Persian & English)'],
-    ['toggle', 'aiTtsAuto', 'Speak assistant replies aloud'],
-    ['seg', 'aiTtsVoiceFa', 'Persian voice', [['fa-IR-DilaraNeural', 'Dilara'], ['fa-IR-FaridNeural', 'Farid']]],
-    ['seg', 'aiTtsVoiceEn', 'English voice', [['en-US-AvaMultilingualNeural', 'Ava'], ['en-US-AndrewMultilingualNeural', 'Andrew'], ['en-US-EmmaMultilingualNeural', 'Emma'], ['en-US-BrianMultilingualNeural', 'Brian']]],
-    ['step', 'aiTtsRate', 'Speech speed', -50, 100, '%', 10],
-    ['step', 'aiTtsVolume', 'Speech volume', 0, 100, '%', 10],
-    ['button', 'aiTestTts', 'Test Edge TTS (FA + EN)', 'Speak'],
+    { kind: 'aiEngineCard' },
+    {
+      title: 'Voice & Conversation',
+      badge: 'Smart Mode',
+      items: [
+        { type: 'seg', key: 'aiVoiceReply', label: 'Spoken replies', sub: 'Typed chat stays silent; voice calls speak', icon: 'volume', tint: 'cyan', opts: [['voice-only', 'Voice Only'], ['always', 'Always'], ['off', 'Muted']] },
+        { type: 'toggle', key: 'aiWakeWord', label: 'Hands-free wake', sub: 'Say “Hello PILLVYN”, «سلام پیلوین», Hola, Bonjour…', icon: 'mic', tint: 'emerald' },
+        { type: 'seg', key: 'aiReasoning', label: 'Response depth', sub: 'Fast for voice; Deep for complex tasks', icon: 'bolt', tint: 'amber', opts: [['fast', 'Fast'], ['deep', 'Deep']] },
+        { type: 'toggle', key: 'aiFullAccess', label: 'Full PC control', sub: 'Enable all 32 Windows & Island tools', icon: 'shield', tint: 'violet' },
+      ],
+    },
+    {
+      title: 'Multilingual Speech & Voices',
+      badge: 'All Languages',
+      items: [
+        { type: 'seg', key: 'aiSttEngine', label: 'Speech engine', sub: 'Auto: fast 99+ lang cloud + local fallback', icon: 'ai', tint: 'blue', opts: [['auto', 'Auto'], ['cloud', 'Cloud'], ['local', 'Local']] },
+        { type: 'seg', key: 'aiSttLang', label: 'Speech language', sub: 'Auto handles all languages & mixed speech', icon: 'scan', tint: 'cyan', opts: [['auto', 'Auto'], ['fa', 'فارسی'], ['en', 'English']] },
+        { type: 'seg', key: 'aiTtsVoiceFa', label: 'Persian voice', sub: 'Speaks Persian segments naturally', icon: 'headphones', tint: 'rose', opts: [['fa-IR-DilaraNeural', 'Dilara'], ['fa-IR-FaridNeural', 'Farid']] },
+        { type: 'seg', key: 'aiTtsVoiceEn', label: 'Global voice', sub: '45+ languages seamlessly (EN, ES, FR, AR…)', icon: 'note', tint: 'violet', opts: [['en-US-AvaMultilingualNeural', 'Ava'], ['en-US-AndrewMultilingualNeural', 'Andrew'], ['en-US-EmmaMultilingualNeural', 'Emma'], ['en-US-BrianMultilingualNeural', 'Brian']] },
+        { type: 'step', key: 'aiTtsRate', label: 'Voice speed', sub: 'Adjust Edge Neural speaking pace', icon: 'sliders', tint: 'slate', min: -50, max: 100, unit: '%', inc: 10 },
+        { type: 'step', key: 'aiTtsVolume', label: 'Voice volume', sub: 'Playback loudness for spoken replies', icon: 'volume', tint: 'slate', min: 0, max: 100, unit: '%', inc: 10 },
+        { type: 'button', key: 'aiTestTts', label: 'Test mixed-language voice', sub: 'Speaks Persian + English + Spanish together', icon: 'play', tint: 'emerald', text: 'Speak' },
+      ],
+    },
+    {
+      title: 'Offline Backup & API Key',
+      badge: 'GapGPT',
+      items: [
+        { type: 'seg', key: 'aiWhisperModel', label: 'Offline Whisper', sub: 'Local backup model when offline', icon: 'download', tint: 'slate', opts: [['small-q5', 'Small Q5'], ['base', 'Base']] },
+        { type: 'aiKeyRow' },
+      ],
+    },
+  ],
+  behavior: [
+    {
+      title: 'Startup & Placement',
+      badge: 'Desktop',
+      items: [
+        { type: 'toggle', key: 'autoStart', label: 'Start with Windows', sub: 'Launch silently when you sign in', icon: 'bolt', tint: 'emerald' },
+        { type: 'step', key: 'topOffset', label: 'Top margin', sub: 'Distance from the screen top edge', icon: 'sliders', tint: 'blue', min: 0, max: 24, unit: 'px', inc: 2 },
+        { type: 'seg', key: 'calendar', label: 'Date format', sub: 'Calendar shown in the resting pill', icon: 'cal', tint: 'violet', opts: [['gregorian', 'Greg.'], ['shamsi', 'Shamsi'], ['shamsi-fa', 'شمسی'], ['both', 'Both']] },
+      ],
+    },
+    {
+      title: 'Visibility, Audio & Alerts',
+      badge: 'Focus',
+      items: [
+        { type: 'toggle', key: 'autoHide', label: 'Auto-hide under windows', sub: 'Tuck neatly when an app touches top edge', icon: 'eye', tint: 'slate' },
+        { type: 'toggle', key: 'hideVideo', label: 'Stay clear of videos', sub: 'Hide automatically during video playback', icon: 'cam', tint: 'amber' },
+        { type: 'toggle', key: 'sounds', label: 'Subtle UI sounds', sub: 'Micro-acoustics for wake, drops & alerts', icon: 'volume', tint: 'cyan' },
+        { type: 'step', key: 'notifSeconds', label: 'Banner duration', sub: 'How long notifications stay visible', icon: 'timer', tint: 'rose', min: 2, max: 15, unit: 's', inc: 1 },
+        { type: 'button', key: 'dnd', label: "Hide Windows' own banners", sub: 'Open Windows Do Not Disturb settings', icon: 'bell', tint: 'blue', text: 'Open' },
+      ],
+    },
+  ],
+  features: [
+    {
+      title: 'Clipboard & File Shelf',
+      badge: 'Productivity',
+      items: [
+        { type: 'toggle', key: 'copyPreview', label: 'Copy preview', sub: 'Briefly show what you just copied', icon: 'copy', tint: 'cyan' },
+        { type: 'toggle', key: 'smartCopy', label: 'Smart copy actions', sub: 'Instant links, math sums & date helpers', icon: 'link', tint: 'violet' },
+        { type: 'toggle', key: 'clipHistory', label: 'Clipboard history', sub: 'Keep copied text & images with pins', icon: 'clipboard', tint: 'blue' },
+        { type: 'toggle', key: 'shelf', label: 'File shelf', sub: 'Drop files onto the pill to drag out later', icon: 'tray', tint: 'amber' },
+        { type: 'toggle', key: 'downloadAlerts', label: 'Download alerts', sub: 'Notify when browser downloads finish', icon: 'download', tint: 'emerald' },
+      ],
+    },
+    {
+      title: 'System Monitors & Hotkeys',
+      badge: 'System',
+      items: [
+        { type: 'toggle', key: 'deviceAlerts', label: 'Charger & Bluetooth', sub: 'Power, battery & audio device alerts', icon: 'bluetooth', tint: 'blue' },
+        { type: 'toggle', key: 'netAlerts', label: 'Internet & VPN', sub: 'Alerts on connection or VPN changes', icon: 'wifi', tint: 'cyan' },
+        { type: 'toggle', key: 'sensorDot', label: 'Privacy indicator', sub: 'Show when mic or camera is active', icon: 'mic', tint: 'rose' },
+        { type: 'toggle', key: 'noteHotkey', label: 'Global shortcuts', sub: 'Ctrl+Alt+N note · T grab · A AI', icon: 'key', tint: 'violet' },
+      ],
+    },
   ],
   about: [
-    ['aboutCard'],
-    ['toggle', 'autoUpdate', 'Update automatically'],
+    { kind: 'aboutCard' },
+    {
+      title: 'Updates',
+      badge: 'Auto',
+      items: [
+        { type: 'toggle', key: 'autoUpdate', label: 'Update automatically', sub: 'Download & install new PILLVYN releases quietly', icon: 'download', tint: 'emerald' },
+      ],
+    },
   ],
 };
 function ensureSettingsHead() {
@@ -2676,8 +2733,127 @@ function ensureSettingsHead() {
     });
     wrap.appendChild(bt);
   }
-  stackHead.appendChild(wrap);
+  const closeBt = document.createElement('button');
+  closeBt.className = 'pillbtn round set-close';
+  closeBt.title = 'Close Settings';
+  setIcon(closeBt, 'close');
+  closeBt.addEventListener('click', () => setStack(false));
+  stackHead.append(wrap, closeBt);
   stackHead.classList.add('on');
+}
+function buildSettingControl(item, s) {
+  if (item.type === 'toggle') {
+    const on = item.key === 'autoStart' ? !!s.autoStartOn : s[item.key] !== false;
+    const sw = document.createElement('button');
+    sw.className = 'sw' + (on ? ' on' : '');
+    sw.setAttribute('role', 'switch');
+    sw.setAttribute('aria-checked', String(on));
+    sw.addEventListener('click', () => {
+      const next = !sw.classList.contains('on');
+      sw.classList.toggle('on', next);
+      sw.setAttribute('aria-checked', String(next));
+      chime('tick');
+      window.pillvyn.setSetting(item.key, next);
+    });
+    return sw;
+  }
+  if (item.type === 'seg') {
+    const seg = document.createElement('div'); seg.className = 'seg';
+    const curVal = s[item.key] || item.opts[0][0];
+    for (const [val, text] of item.opts) {
+      const bt = document.createElement('button'); bt.textContent = text;
+      if (curVal === val) bt.className = 'on';
+      bt.addEventListener('click', () => { chime('tick'); window.pillvyn.setSetting(item.key, val); });
+      seg.appendChild(bt);
+    }
+    return seg;
+  }
+  if (item.type === 'step') {
+    const stepBy = item.inc || 1;
+    const raw = Number(s[item.key]);
+    const cur = clamp(Number.isFinite(raw) ? raw : item.min, item.min, item.max);
+    const box = document.createElement('div'); box.className = 'step-box';
+    const mk = (icon, d) => {
+      const bt = document.createElement('button');
+      bt.className = 'ib small';
+      bt.innerHTML = svg(icon);
+      bt.disabled = (d < 0 && cur <= item.min) || (d > 0 && cur >= item.max);
+      bt.addEventListener('click', () => {
+        const liveRaw = Number(st.settings && st.settings[item.key]);
+        const live = clamp(Number.isFinite(liveRaw) ? liveRaw : cur, item.min, item.max);
+        chime('tick');
+        window.pillvyn.setSetting(item.key, clamp(live + d * stepBy, item.min, item.max));
+      });
+      return bt;
+    };
+    const num = document.createElement('span'); num.className = 'num'; num.textContent = cur + (item.unit || '');
+    box.append(mk('minus', -1), num, mk('plus', 1));
+    return box;
+  }
+  if (item.type === 'button') {
+    const bt = document.createElement('button'); bt.className = 'go'; bt.textContent = item.text;
+    bt.addEventListener('click', () => {
+      if (item.key === 'tour') setStack(true, 'tour');
+      else if (item.key === 'aiTestTts' && window.pillvynAi) {
+        bt.textContent = 'Speaking…';
+        window.pillvynAi.speak('سلام! من پیلوین نسخه ۴.۲ هستم. Visual Studio Code و Chrome آماده است! Hello, I speak all languages fluently. ¡Hola!').then(() => { bt.textContent = item.text; });
+      } else window.pillvyn.action(item.key);
+    });
+    return bt;
+  }
+  return null;
+}
+function buildAiKeyItem(s) {
+  const wrap = document.createElement('div'); wrap.className = 'set-item set-key-item';
+  const top = document.createElement('div'); top.className = 'ai-card-top';
+  const left = document.createElement('div'); left.className = 'set-item-lead';
+  const ic = document.createElement('span'); ic.className = 'set-ic ic-violet'; ic.innerHTML = svg('key');
+  const txt = document.createElement('div'); txt.className = 'set-txt';
+  const lbl = document.createElement('b'); lbl.textContent = 'GapGPT API Key';
+  const sub = document.createElement('small'); sub.textContent = s.aiCustomKey ? 'Using your personal API key' : 'Built-in shared key active for all users';
+  txt.append(lbl, sub);
+  left.append(ic, txt);
+  const mdl = document.createElement('span'); mdl.className = 'ai-model-tag'; mdl.textContent = s.aiModel || 'gapgpt-gemma-26b-a4b';
+  top.append(left, mdl);
+
+  const rowIn = document.createElement('div'); rowIn.className = 'ai-key-in';
+  const inp = document.createElement('input');
+  inp.id = 'ai-key-input'; inp.type = 'password'; inp.spellcheck = false; inp.autocomplete = 'off';
+  inp.placeholder = s.aiCustomKey
+    ? `${s.aiKeyMasked} · enter new key`
+    : `${s.aiKeyMasked || 'Built-in GapGPT (Active)'} · optional custom key`;
+  inp.addEventListener('pointerdown', () => holdKeys(() => inp.focus()));
+  inp.addEventListener('focus', () => holdKeys());
+  const saveBtn = document.createElement('button'); saveBtn.className = 'go solid'; saveBtn.textContent = 'Save';
+  const doSave = async () => {
+    const val = inp.value.trim();
+    if (!val) return;
+    const ok = await window.pillvyn.aiSetKey(val);
+    inp.value = '';
+    releaseKeys(false);
+    if (ok) {
+      chime('tick');
+      flash('Custom GapGPT key saved');
+      if (window.pillvynAi) window.pillvynAi.refreshStatus();
+    } else {
+      flash('Could not save key');
+    }
+  };
+  inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doSave(); } });
+  saveBtn.addEventListener('click', doSave);
+  rowIn.append(inp, saveBtn);
+  if (s.aiCustomKey) {
+    const rst = document.createElement('button'); rst.className = 'go'; rst.textContent = 'Reset';
+    rst.title = 'Restore built-in PILLVYN GapGPT key';
+    rst.addEventListener('click', async () => {
+      await window.pillvyn.aiSetKey('');
+      chime('tick'); flash('Built-in GapGPT key restored');
+      if (window.pillvynAi) window.pillvynAi.refreshStatus();
+    });
+    rowIn.appendChild(rst);
+  }
+  wrap.append(top, rowIn);
+  return wrap;
 }
 function renderSettings() {
   $('#stack-clear').classList.add('hidden');
@@ -2696,78 +2872,27 @@ function renderSettings() {
     row.append(ic, l, go);
     stackList.appendChild(row);
   }
-  const items = SETTINGS_SECTIONS[st.settingsTab] || SETTINGS_SECTIONS.appearance;
-  items.forEach(([type, key, label, a, b, unit, inc], i) => {
-    if (type === 'sec') {
-      const h = document.createElement('div'); h.className = 'set-sec'; h.textContent = key;
-      stackList.appendChild(h);
-      return;
-    }
-    if (type === 'aiEngineCard') {
+  const groups = SETTINGS_GROUPS[st.settingsTab] || SETTINGS_GROUPS.appearance;
+  groups.forEach((grp, idx) => {
+    if (grp.kind === 'aiEngineCard') {
       stackList.appendChild(buildAiEngineCard());
       return;
     }
-    if (type === 'aiKeyRow') {
-      const box = document.createElement('div'); box.className = 'row set ai-key-box'; box.style.setProperty('--i', Math.min(i, 6));
-      const top = document.createElement('div'); top.className = 'ai-card-top';
-      const lbl = document.createElement('b'); lbl.textContent = 'GapGPT API Key';
-      const mdl = document.createElement('span'); mdl.className = 'ai-model-tag'; mdl.textContent = s.aiModel || 'gapgpt-gemma-26b-a4b';
-      top.append(lbl, mdl);
-      const rowIn = document.createElement('div'); rowIn.className = 'ai-key-in';
-      const inp = document.createElement('input');
-      inp.id = 'ai-key-input'; inp.type = 'password'; inp.spellcheck = false; inp.autocomplete = 'off';
-      inp.placeholder = s.aiCustomKey
-        ? `${s.aiKeyMasked} · enter new key`
-        : `${s.aiKeyMasked || 'Built-in GapGPT (Active)'} · optional custom key`;
-      inp.addEventListener('pointerdown', () => holdKeys(() => inp.focus()));
-      inp.addEventListener('focus', () => holdKeys());
-      const saveBtn = document.createElement('button'); saveBtn.className = 'go solid'; saveBtn.textContent = 'Save';
-      const doSave = async () => {
-        const val = inp.value.trim();
-        if (!val) return;
-        const ok = await window.pillvyn.aiSetKey(val);
-        inp.value = '';
-        releaseKeys(false);
-        if (ok) {
-          chime('tick');
-          flash('Custom GapGPT key saved');
-          if (window.pillvynAi) window.pillvynAi.refreshStatus();
-        } else {
-          flash('Could not save key');
-        }
-      };
-      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doSave(); } });
-      saveBtn.addEventListener('click', doSave);
-      rowIn.append(inp, saveBtn);
-      if (s.aiCustomKey) {
-        const rst = document.createElement('button'); rst.className = 'go'; rst.textContent = 'Reset';
-        rst.title = 'Restore built-in PILLVYN GapGPT key';
-        rst.addEventListener('click', async () => {
-          await window.pillvyn.aiSetKey('');
-          chime('tick'); flash('Built-in GapGPT key restored');
-          if (window.pillvynAi) window.pillvynAi.refreshStatus();
-        });
-        rowIn.appendChild(rst);
-      }
-      box.append(top, rowIn);
-      stackList.appendChild(box);
-      return;
-    }
-    if (type === 'aboutCard') {
+    if (grp.kind === 'aboutCard') {
       const card = document.createElement('div'); card.className = 'row set about-card'; card.style.setProperty('--i', 0);
       const ic = document.createElement('img'); ic.className = 'about-logo'; ic.src = 'icon.png'; ic.alt = 'PILLVYN';
       const meta = document.createElement('div'); meta.className = 'about-meta';
       const title = document.createElement('div'); title.className = 'about-title';
       const name = document.createElement('b'); name.textContent = s.appName || 'PILLVYN';
-      const ver = document.createElement('span'); ver.className = 'ver-pill'; ver.textContent = 'v' + (s.version || '4.1.0');
+      const ver = document.createElement('span'); ver.className = 'ver-pill'; ver.textContent = 'v' + (s.version || '4.2.0');
       title.append(name, ver);
-      const sub = document.createElement('div'); sub.className = 'about-sub'; sub.textContent = 'Dynamic Island · 12 Studio Themes · Gemma 4 AI';
+      const sub = document.createElement('div'); sub.className = 'about-sub'; sub.textContent = 'Dynamic Island · 12 Studio Themes · Multilingual Voice AI';
       meta.append(title, sub);
       card.append(ic, meta);
       stackList.appendChild(card);
 
       const acts = document.createElement('div'); acts.className = 'row set about-acts'; acts.style.setProperty('--i', 1);
-      const tourBt = document.createElement('button'); tourBt.innerHTML = svg('sparkles') + '<span>What PILLVYN can do</span>';
+      const tourBt = document.createElement('button'); tourBt.innerHTML = svg('sparkles') + '<span>Feature Tour</span>';
       tourBt.addEventListener('click', () => setStack(true, 'tour'));
       const upBt = document.createElement('button');
       upBt.innerHTML = svg('download') + '<span>' + (st.update ? 'Install ' + st.update : 'Check updates') + '</span>';
@@ -2778,21 +2903,24 @@ function renderSettings() {
         if (r.startsWith('ready')) { st.update = r.slice(6); gearBadge.classList.add('on'); renderStack(); return; }
         sp.textContent = r === 'none' ? 'Up to date' : 'Could not check';
       });
-      const ghBt = document.createElement('button'); ghBt.style.flex = '0 0 88px'; ghBt.innerHTML = svg('ext') + '<span>GitHub</span>';
+      const ghBt = document.createElement('button'); ghBt.style.flex = '0 0 92px'; ghBt.innerHTML = svg('ext') + '<span>GitHub</span>';
       ghBt.addEventListener('click', () => window.pillvyn.openUrl('https://github.com/EbramJames/PILLVYN'));
       acts.append(tourBt, upBt, ghBt);
       stackList.appendChild(acts);
       return;
     }
-    if (type === 'themes') {
-      const now = THEMES[s[key]] ? s[key] : a[0];
-      const box = document.createElement('div'); box.className = 'row set themes-box'; box.style.setProperty('--i', Math.min(i, 6));
+    if (grp.kind === 'themes') {
+      const now = THEMES[s[grp.key]] ? s[grp.key] : grp.list[0];
+      const box = document.createElement('div'); box.className = 'row set themes-box'; box.style.setProperty('--i', Math.min(idx, 5));
       const hdr = document.createElement('div'); hdr.className = 'themes-hdr';
-      const l = document.createElement('span'); l.className = 'lbl'; l.textContent = label;
+      const l = document.createElement('span'); l.className = 'lbl'; l.textContent = grp.label;
+      const right = document.createElement('div'); right.className = 'themes-hdr-r';
       const n = document.createElement('span'); n.className = 'swn'; n.textContent = (THEMES[now] && THEMES[now].name) || 'Liquid Glass';
-      hdr.append(l, n);
+      const bdg = document.createElement('span'); bdg.className = 'set-group-badge'; bdg.textContent = grp.badge || '';
+      right.append(n, bdg);
+      hdr.append(l, right);
       const grid = document.createElement('div'); grid.className = 'theme-grid';
-      for (const val of a) {
+      for (const val of grp.list) {
         const card = document.createElement('button');
         card.className = 'theme-card' + (val === now ? ' on' : '');
         card.dataset.theme = val;
@@ -2802,7 +2930,7 @@ function renderSettings() {
         card.append(prev, nm);
         card.addEventListener('click', () => {
           triggerSheen(); chime('tick');
-          window.pillvyn.setSetting(key, val);
+          window.pillvyn.setSetting(grp.key, val);
         });
         grid.appendChild(card);
       }
@@ -2810,68 +2938,59 @@ function renderSettings() {
       stackList.appendChild(box);
       return;
     }
-    const row = document.createElement('div'); row.className = 'row set'; row.style.setProperty('--i', Math.min(i, 6));
-    const l = document.createElement('span'); l.className = 'lbl'; l.textContent = label; row.appendChild(l);
-    if (type === 'toggle') {
-      const on = key === 'autoStart' ? !!s.autoStartOn : s[key] !== false;
-      const sw = document.createElement('button');
-      sw.className = 'sw' + (on ? ' on' : '');
-      sw.setAttribute('role', 'switch');
-      sw.setAttribute('aria-checked', String(on));
-      sw.addEventListener('click', () => {
-        const next = !sw.classList.contains('on');
-        sw.classList.toggle('on', next);
-        sw.setAttribute('aria-checked', String(next));
-        chime('tick');
-        window.pillvyn.setSetting(key, next);
-      });
-      row.appendChild(sw);
-    } else if (type === 'seg') {
-      const seg = document.createElement('div'); seg.className = 'seg';
-      const curVal = s[key] || a[0][0];
-      for (const [val, text] of a) {
-        const bt = document.createElement('button'); bt.textContent = text;
-        if (curVal === val) bt.className = 'on';
-        bt.addEventListener('click', () => { chime('tick'); window.pillvyn.setSetting(key, val); });
-        seg.appendChild(bt);
+
+    // Grouped Bento Card (.set-group)
+    const card = document.createElement('div');
+    card.className = 'row set set-group';
+    card.style.setProperty('--i', Math.min(idx, 5));
+
+    if (grp.title) {
+      const hdr = document.createElement('div'); hdr.className = 'set-group-hdr';
+      const t = document.createElement('span'); t.className = 'set-group-ttl'; t.textContent = grp.title;
+      hdr.appendChild(t);
+      if (grp.badge) {
+        const bdg = document.createElement('span'); bdg.className = 'set-group-badge'; bdg.textContent = grp.badge;
+        hdr.appendChild(bdg);
       }
-      row.appendChild(seg);
-    } else if (type === 'step') {
-      const stepBy = inc || 1;
-      const raw = Number(s[key]);
-      const cur = clamp(Number.isFinite(raw) ? raw : a, a, b);
-      const mk = (icon, d) => {
-        const bt = document.createElement('button');
-        bt.className = 'ib small';
-        bt.innerHTML = svg(icon);
-        bt.disabled = (d < 0 && cur <= a) || (d > 0 && cur >= b);
-        bt.addEventListener('click', () => {
-          const liveRaw = Number(st.settings && st.settings[key]);
-          const live = clamp(Number.isFinite(liveRaw) ? liveRaw : cur, a, b);
-          chime('tick');
-          window.pillvyn.setSetting(key, clamp(live + d * stepBy, a, b));
-        });
-        return bt;
-      };
-      const num = document.createElement('span'); num.className = 'num'; num.textContent = cur + unit;
-      row.append(mk('minus', -1), num, mk('plus', 1));
-    } else if (type === 'button') {
-      const bt = document.createElement('button'); bt.className = 'go'; bt.textContent = a;
-      bt.addEventListener('click', () => {
-        if (key === 'tour') setStack(true, 'tour');
-        else if (key === 'aiTestTts' && window.pillvynAi) {
-          bt.textContent = 'Speaking…';
-          window.pillvynAi.speak('سلام! من پیلوین نسخه ۴.۱ هستم، دستیار هوشمند شما. Hello! PILLVYN v4.1 Voice AI is ready.').then(() => { bt.textContent = a; });
-        } else window.pillvyn.action(key);
-      });
-      row.appendChild(bt);
+      card.appendChild(hdr);
     }
-    stackList.appendChild(row);
+
+    const body = document.createElement('div'); body.className = 'set-group-body';
+    for (const item of grp.items || []) {
+      if (item.type === 'aiKeyRow') {
+        body.appendChild(buildAiKeyItem(s));
+        continue;
+      }
+      const el = document.createElement('div');
+      el.className = 'set-item';
+      const lead = document.createElement('div'); lead.className = 'set-item-lead';
+      if (item.icon) {
+        const ic = document.createElement('span');
+        ic.className = 'set-ic ic-' + (item.tint || 'slate');
+        ic.innerHTML = svg(item.icon);
+        lead.appendChild(ic);
+      }
+      const txt = document.createElement('div'); txt.className = 'set-txt';
+      const b = document.createElement('b'); b.textContent = item.label;
+      txt.appendChild(b);
+      if (item.sub) {
+        const sm = document.createElement('small'); sm.textContent = item.sub;
+        txt.appendChild(sm);
+      }
+      lead.appendChild(txt);
+      el.appendChild(lead);
+      const ctrl = buildSettingControl(item, s);
+      if (ctrl) el.appendChild(ctrl);
+      body.appendChild(el);
+    }
+    card.appendChild(body);
+    stackList.appendChild(card);
   });
+
   if (st.settingsTab !== 'about') {
     const info = document.createElement('div'); info.className = 'row set info';
     const ic = document.createElement('img'); ic.className = 'brand-ic'; ic.src = 'icon.png'; ic.alt = '';
-    const lbl = document.createElement('span'); lbl.textContent = (s.appName || 'PILLVYN') + ' ' + (s.version || '');
+    const lbl = document.createElement('span'); lbl.textContent = (s.appName || 'PILLVYN') + ' ' + (s.version || '4.2.0');
     info.append(ic, lbl);
     const up = document.createElement('button'); up.className = 'go'; up.textContent = st.update ? 'Install ' + st.update : 'Check for updates';
     up.addEventListener('click', async () => {
@@ -2887,7 +3006,7 @@ function renderSettings() {
 }
 // What PILLVYN can do: one row per feature, under the pill. A click on a row tries the thing itself.
 const TOUR = [
-  ['ai', 'PILLVYN v4.1 Voice AI', 'Say “Hello PILLVYN” · GapGPT Gemma 4 26B · 32 Windows & Island tools', 'ai', 'Ctrl Alt A'],
+  ['ai', 'PILLVYN v4.2 Multilingual Voice AI', 'Fast Cloud+Local wake word · All languages & mixed speech · Text silent, Voice speaks', 'ai', 'Ctrl Alt A'],
   ['note', 'Now playing', 'Play something: cover, title and controls appear here'],
   ['bell', 'Notifications', 'One line on the pill. Click it to open that chat', 'inbox'],
   ['link', 'Smart copy', 'Copy a link, a sum or a date, then click the line'],
@@ -2897,7 +3016,7 @@ const TOUR = [
   ['clipboard', 'Clipboard history', 'Everything you copied, with images and pins', 'clips'],
   ['key', 'Passwords', 'Makes one, asks what it is for, keeps it encrypted', 'vault'],
   ['timer', 'Timer', 'Stays in sight while it runs', 'timer'],
-  ['gear', '12 Studio Themes & Settings', 'Liquid Glass, Cyberpunk, Sakura Glass, Emerald Velvet & Holo Prism', 'settings'],
+  ['gear', '12 Studio Themes & Bento Settings', 'Redesigned Studio UI · Liquid Glass, Cyberpunk, Sakura, Emerald & Prism', 'settings'],
 ];
 function renderTour() {
   $('#stack-clear').classList.add('hidden');

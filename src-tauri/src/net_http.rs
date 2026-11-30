@@ -18,7 +18,7 @@ fn shared_session() -> Result<*mut c_void, String> {
     static SESSION: OnceLock<usize> = OnceLock::new();
     let ptr = *SESSION.get_or_init(|| unsafe {
         WinHttpOpen(
-            &HSTRING::from("PILLVYN/4.1.0"),
+            &HSTRING::from("PILLVYN/4.2.0"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -322,7 +322,7 @@ pub fn download_file(
     let parsed = parse_url(url)?;
     unsafe {
         let session = WinHandle::new(WinHttpOpen(
-            &HSTRING::from("PILLVYN/4.1.0"),
+            &HSTRING::from("PILLVYN/4.2.0"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),

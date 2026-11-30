@@ -23,8 +23,8 @@ pub static MIC_METER: AtomicBool = AtomicBool::new(false);
 
 const TARGET_RATE: usize = 48_000;
 const BATCH_SAMPLES: usize = 1_920; // 40 ms @ 48 kHz = 4 RNNoise 10ms frames
-const PREROLL_PACKETS: usize = 13; // 13 * 40 ms = 520 ms pre-roll before speech onset
-const HANG_PACKETS: usize = 65; // 65 * 40 ms = 2.6 s post-speech hang so Silero VAD endpoints cleanly
+const PREROLL_PACKETS: usize = 14; // 14 * 40 ms = 560 ms pre-roll before speech onset
+const HANG_PACKETS: usize = 45; // 45 * 40 ms = 1.8 s post-speech hang for snappy standby re-arming
 
 pub fn set_config(on: bool, standby: bool, meter: bool) {
     MIC_STANDBY.store(standby, SeqCst);
@@ -77,12 +77,13 @@ impl StandbyGate {
         }
 
         // Smoothly track ambient room noise only during quiet frames
-        if self.hang_left == 0 && rms < (self.noise_floor * 2.2).max(0.025) {
-            self.noise_floor = (self.noise_floor * 0.96 + rms * 0.04).clamp(0.003, 0.045);
+        if self.hang_left == 0 && rms < (self.noise_floor * 2.0).max(0.018) {
+            self.noise_floor = (self.noise_floor * 0.96 + rms * 0.04).clamp(0.0018, 0.035);
         }
 
-        let open_thresh = (self.noise_floor * 2.4).max(0.012);
-        let cont_thresh = (self.noise_floor * 1.65).max(0.008);
+        // Responsive low-floor thresholds so quiet & normal microphones trigger wake word effortlessly
+        let open_thresh = (self.noise_floor * 2.0).max(0.0045);
+        let cont_thresh = (self.noise_floor * 1.45).max(0.0032);
 
         if self.hang_left > 0 {
             if rms >= cont_thresh {

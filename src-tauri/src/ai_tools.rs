@@ -213,7 +213,7 @@ pub fn tool_definitions(full_access: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "manage_settings",
-                "description": "Read or change ANY PILLVYN setting directly: skin, face (eyes/clock/logo), calendar (gregorian/shamsi/shamsi-fa/both), shimmer, sounds, musicReact, autoHide, hideVideo, topOffset (0-24), notifSeconds (2-15), aiWakeWord, aiFullAccess, aiReasoning (fast/deep), aiSttLang (auto/fa/en), aiSttEngine (auto/local/cloud), aiTtsAuto, aiTtsRate (-50..100), aiTtsVolume (0..100), aiTtsVoiceFa, aiTtsVoiceEn.",
+                "description": "Read or change ANY PILLVYN setting directly: skin, face (eyes/clock/logo), calendar (gregorian/shamsi/shamsi-fa/both), shimmer, sounds, musicReact, autoHide, hideVideo, topOffset (0-24), notifSeconds (2-15), aiWakeWord, aiVoiceReply (voice-only/always/off), aiFullAccess, aiReasoning (fast/deep), aiSttLang (auto/fa/en), aiSttEngine (auto/local/cloud), aiTtsRate (-50..100), aiTtsVolume (0..100), aiTtsVoiceFa, aiTtsVoiceEn.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -844,6 +844,20 @@ pub(crate) fn resolve_user_path(raw: &str) -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("C:\\"));
     let lower = trimmed.to_ascii_lowercase();
+    // Remap common LLM placeholder Windows user paths (e.g. "C:\Users\User\Desktop\...") to real USERPROFILE
+    for fake in [
+        "c:\\users\\user\\",
+        "c:/users/user/",
+        "c:\\users\\username\\",
+        "c:/users/username/",
+        "c:\\users\\<username>\\",
+        "c:/users/<username>/",
+    ] {
+        if lower.starts_with(fake) && !Path::new("C:\\Users\\User").exists() {
+            let rest = &trimmed[fake.len()..];
+            return home.join(rest.replace('/', "\\"));
+        }
+    }
     match lower.as_str() {
         "" | "home" | "~" => return home,
         "desktop" => return home.join("Desktop"),

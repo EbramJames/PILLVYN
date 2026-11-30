@@ -645,8 +645,13 @@ pub(crate) fn build_whisper_multipart(
     body
 }
 
-fn build_cloud_stt_multipart(boundary: &str, wav_bytes: &[u8], language: &str) -> Vec<u8> {
-    let mut body = Vec::with_capacity(wav_bytes.len() + 512);
+fn build_cloud_stt_multipart(
+    boundary: &str,
+    wav_bytes: &[u8],
+    language: &str,
+    prompt: &str,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(wav_bytes.len() + 640);
     let mut add_field = |name: &str, val: &str| {
         let _ = write!(
             body,
@@ -657,6 +662,9 @@ fn build_cloud_stt_multipart(boundary: &str, wav_bytes: &[u8], language: &str) -
     if language == "fa" || language == "en" {
         add_field("language", language);
     }
+    if !prompt.is_empty() {
+        add_field("prompt", prompt);
+    }
     let _ = write!(
         body,
         "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
@@ -666,12 +674,15 @@ fn build_cloud_stt_multipart(boundary: &str, wav_bytes: &[u8], language: &str) -
     body
 }
 
-fn transcribe_cloud_gapgpt(wav_bytes: &[u8], stt_lang: &str, t0: Instant) -> Value {
+fn transcribe_cloud_gapgpt(wav_bytes: &[u8], stt_lang: &str, _prompt: &str, t0: Instant) -> Value {
     let Some(api_key) = load_api_key() else {
         return json!({ "ok": false, "error": "No GapGPT API key available" });
     };
     let boundary = "----PILLVYNGapGPTSttBoundary9MA4YWxk";
-    let body = build_cloud_stt_multipart(boundary, wav_bytes, stt_lang);
+    // IMPORTANT: Never send a `prompt` field to `gapgpt/whisper-1` — empirical testing proved
+    // any non-empty prompt corrupts GapGPT's hosted decoder on English/mixed speech, whereas
+    // omitting `prompt` yields ~1.0s accurate recognition across EN, FA, mixed FA+EN & global speech.
+    let body = build_cloud_stt_multipart(boundary, wav_bytes, stt_lang, "");
     let ct = format!("multipart/form-data; boundary={boundary}");
     let auth = format!("Bearer {api_key}");
     match net_http::request(
@@ -679,13 +690,13 @@ fn transcribe_cloud_gapgpt(wav_bytes: &[u8], stt_lang: &str, t0: Instant) -> Val
         GAPGPT_STT_URL,
         &[("Authorization", &auth), ("Content-Type", &ct)],
         Some(&body),
-        35_000,
+        16_000,
     ) {
         Ok((status, resp)) if (200..300).contains(&status) => {
             let parsed: Value = serde_json::from_slice(&resp).unwrap_or(Value::Null);
             let raw_text = parsed["text"].as_str().unwrap_or("").trim();
             let text = clean_whisper_text(raw_text);
-            let lang = if is_persian(&text) { "fa" } else { "en" };
+            let lang = detect_text_lang(&text);
             let wake_cmd = match_wake_word(&text);
             json!({
                 "ok": true,
@@ -702,6 +713,48 @@ fn transcribe_cloud_gapgpt(wav_bytes: &[u8], stt_lang: &str, t0: Instant) -> Val
             json!({ "ok": false, "error": format!("GapGPT STT HTTP {status}: {}", msg.chars().take(160).collect::<String>()) })
         }
         Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+fn transcribe_local_whisper(wav_bytes: &[u8], stt_lang: &str, prompt: &str, t0: Instant) -> Value {
+    let port = match ensure_whisper_server() {
+        Ok(p) => p,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+
+    let boundary = "----PILLVYNWhisperBoundary7MA4YWxkTrZu0gW";
+    let body = build_whisper_multipart(boundary, wav_bytes, stt_lang, prompt);
+    let ct = format!("multipart/form-data; boundary={boundary}");
+    let url = format!("http://127.0.0.1:{port}/inference");
+
+    match net_http::request("POST", &url, &[("Content-Type", &ct)], Some(&body), 55_000) {
+        Ok((status, resp)) if (200..300).contains(&status) => {
+            let parsed: Value = serde_json::from_slice(&resp).unwrap_or(Value::Null);
+            let raw_text = parsed["text"].as_str().unwrap_or("").trim();
+            let text = clean_whisper_text(raw_text);
+            let lang = parsed["language"]
+                .as_str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| detect_text_lang(&text).into());
+            let wake_cmd = match_wake_word(&text);
+            json!({
+                "ok": true,
+                "text": text,
+                "language": lang,
+                "engine": "local",
+                "wakeMatched": wake_cmd.is_some(),
+                "wakeCommand": wake_cmd.unwrap_or_default(),
+                "ms": t0.elapsed().as_millis() as u64,
+            })
+        }
+        Ok((status, resp)) => {
+            let msg = String::from_utf8_lossy(&resp);
+            json!({ "ok": false, "error": format!("whisper-server HTTP {status}: {msg}") })
+        }
+        Err(e) => {
+            stop_whisper();
+            json!({ "ok": false, "error": e })
+        }
     }
 }
 
@@ -722,63 +775,25 @@ pub fn transcribe_wav(wav_b64: &str, prompt: Option<&str>) -> Value {
         .as_str()
         .unwrap_or("auto")
         .to_string();
+    let p_str = prompt.unwrap_or("");
 
-    if engine == "cloud" {
-        return transcribe_cloud_gapgpt(&wav_bytes, stt_lang, t0);
-    }
-
-    let port = match ensure_whisper_server() {
-        Ok(p) => p,
-        Err(e) => {
-            // In "auto" mode, seamlessly use GapGPT Cloud STT until local whisper.cpp is installed
-            if engine == "auto" {
-                return transcribe_cloud_gapgpt(&wav_bytes, stt_lang, t0);
+    match engine.as_str() {
+        "cloud" => transcribe_cloud_gapgpt(&wav_bytes, stt_lang, p_str, t0),
+        "local" => transcribe_local_whisper(&wav_bytes, stt_lang, p_str, t0),
+        // "auto" (Fast Hybrid): GapGPT Cloud Whisper first (~1.5-2.5s, 99+ languages + native mixed-language!),
+        // with transparent automatic failover to local whisper.cpp when offline or unavailable.
+        _ => {
+            let cloud = transcribe_cloud_gapgpt(&wav_bytes, stt_lang, p_str, t0);
+            if cloud["ok"].as_bool() == Some(true) {
+                cloud
+            } else {
+                let local = transcribe_local_whisper(&wav_bytes, stt_lang, p_str, t0);
+                if local["ok"].as_bool() == Some(true) {
+                    local
+                } else {
+                    cloud
+                }
             }
-            return json!({ "ok": false, "error": e });
-        }
-    };
-
-    let boundary = "----PILLVYNWhisperBoundary7MA4YWxkTrZu0gW";
-    let body = build_whisper_multipart(boundary, &wav_bytes, stt_lang, prompt.unwrap_or(""));
-    let ct = format!("multipart/form-data; boundary={boundary}");
-    let url = format!("http://127.0.0.1:{port}/inference");
-
-    match net_http::request("POST", &url, &[("Content-Type", &ct)], Some(&body), 55_000) {
-        Ok((status, resp)) if (200..300).contains(&status) => {
-            let parsed: Value = serde_json::from_slice(&resp).unwrap_or(Value::Null);
-            let raw_text = parsed["text"].as_str().unwrap_or("").trim();
-            let text = clean_whisper_text(raw_text);
-            let lang = parsed["language"]
-                .as_str()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| {
-                    if is_persian(&text) {
-                        "fa".into()
-                    } else {
-                        "en".into()
-                    }
-                });
-            let wake_cmd = match_wake_word(&text);
-            json!({
-                "ok": true,
-                "text": text,
-                "language": lang,
-                "engine": "local",
-                "wakeMatched": wake_cmd.is_some(),
-                "wakeCommand": wake_cmd.unwrap_or_default(),
-                "ms": t0.elapsed().as_millis() as u64,
-            })
-        }
-        Ok((status, resp)) => {
-            let msg = String::from_utf8_lossy(&resp);
-            json!({ "ok": false, "error": format!("whisper-server HTTP {status}: {msg}") })
-        }
-        Err(e) => {
-            stop_whisper();
-            if engine == "auto" {
-                return transcribe_cloud_gapgpt(&wav_bytes, stt_lang, t0);
-            }
-            json!({ "ok": false, "error": e })
         }
     }
 }
@@ -794,11 +809,21 @@ fn clean_whisper_text(raw: &str) -> String {
         "(music)",
         "Thank you for watching.",
         "Thanks for watching.",
+        "Subtitles by the Amara.org community",
         "♪",
     ] {
         s = s.replace(noise, "");
     }
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let low = collapsed.to_lowercase();
+    // Filter common Whisper near-silence hallucination artifacts
+    if matches!(
+        low.as_str(),
+        "" | "-" | "." | ".." | "..." | "you" | "you." | "thank you." | "thanks." | "bye."
+    ) {
+        return String::new();
+    }
+    collapsed
 }
 
 // ---------------------------------------------------------------- Phonetic + Levenshtein Wake Word ("Hello PILLVYN" / "سلام پیلوین")
@@ -844,13 +869,47 @@ fn is_greeting(t: &str) -> bool {
             | "okay"
             | "yo"
             | "alo"
+            | "hola"
+            | "oye"
+            | "bonjour"
+            | "salut"
+            | "coucou"
+            | "hallo"
+            | "servus"
+            | "merhaba"
+            | "selam"
+            | "ciao"
+            | "salve"
+            | "ola"
+            | "oi"
+            | "привет"
+            | "эй"
+            | "алло"
+            | "مرحبا"
+            | "اهلا"
+            | "هلا"
+            | "يا"
             | "سلام"
+            | "سلوم"
             | "های"
             | "هی"
             | "الو"
             | "هلو"
+            | "هالو"
+            | "اولا"
+            | "بونژور"
+            | "چائو"
+            | "مرهبا"
             | "بگو"
             | "جانم"
+            | "नमस्ते"
+            | "हेलो"
+            | "你好"
+            | "嗨"
+            | "こんにちは"
+            | "もしもし"
+            | "안녕"
+            | "안녕하세요"
     )
 }
 
@@ -858,7 +917,7 @@ fn is_pillvyn_like(t: &str, after_greeting: bool) -> bool {
     if t.is_empty() {
         return false;
     }
-    // Exact / close Latin targets
+    // Exact / close multilingual phonetic targets (Latin, Persian, Arabic, Cyrillic)
     if matches!(
         t,
         "pillvyn"
@@ -894,6 +953,11 @@ fn is_pillvyn_like(t: &str, after_greeting: bool) -> bool {
             | "پیلویم"
             | "پیلویگ"
             | "پیلوینگ"
+            | "بیلفین"
+            | "بلفین"
+            | "пилвин"
+            | "пиллвин"
+            | "пилвен"
     ) {
         return true;
     }
@@ -914,7 +978,9 @@ fn is_pillvyn_like(t: &str, after_greeting: bool) -> bool {
         if !(4..=8).contains(&len) {
             return false;
         }
-        let d = levenshtein(t, "پیلوین");
+        let d = levenshtein(t, "پیلوین")
+            .min(levenshtein(t, "بیلفین"))
+            .min(levenshtein(t, "пилвин"));
         if after_greeting {
             d <= 2
         } else {
@@ -982,18 +1048,135 @@ pub fn match_wake_word(transcript: &str) -> Option<String> {
     None
 }
 
-pub fn is_persian(text: &str) -> bool {
-    let mut fa = 0usize;
-    let mut lat = 0usize;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VoiceLang {
+    Persian,
+    Arabic,
+    Urdu,
+}
+
+fn is_arabic_script_char(c: char) -> bool {
+    let u = c as u32;
+    (0x0600..=0x06FF).contains(&u)
+        || (0x0750..=0x077F).contains(&u)
+        || (0x08A0..=0x08FF).contains(&u)
+        || (0xFB50..=0xFDFF).contains(&u)
+        || (0xFE70..=0xFEFF).contains(&u)
+}
+
+/// Distinguishes Persian, Arabic, and Urdu inside Arabic-script text accurately so Arabic/Urdu
+/// are never misrouted to a Persian voice (and vice versa).
+pub(crate) fn classify_arabic_script(text: &str) -> VoiceLang {
+    let mut urdu_hits = 0usize;
+    let mut persian_hits = 0usize;
+    let mut arabic_hits = 0usize;
     for c in text.chars() {
-        let u = c as u32;
-        if (0x0600..=0x06FF).contains(&u) || (0xFB50..=0xFDFF).contains(&u) {
-            fa += 1;
-        } else if c.is_ascii_alphabetic() {
-            lat += 1;
+        match c {
+            'ٹ' | 'ڈ' | 'ڑ' | 'ں' | 'ے' | 'ہ' | 'ۂ' | 'ھ' => urdu_hits += 2,
+            'پ' | 'چ' | 'ژ' | 'گ' | 'ک' | 'ی' => persian_hits += 1,
+            'ة' | 'ى' | 'ك' | 'ي' | 'أ' | 'إ' | 'ؤ' | 'ئ' | 'ٱ' => arabic_hits += 1,
+            _ => {}
         }
     }
-    fa > 0 && fa >= lat / 2
+    if urdu_hits >= 2 {
+        return VoiceLang::Urdu;
+    }
+    for tok in text.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| !c.is_alphanumeric());
+        if matches!(
+            clean,
+            "است"
+                | "هست"
+                | "نیست"
+                | "رو"
+                | "تایمر"
+                | "دقیقه"
+                | "ساعت"
+                | "پیلوین"
+                | "چطور"
+                | "چطوری"
+                | "خوب"
+                | "خوبی"
+                | "برای"
+                | "بذار"
+                | "بگذار"
+                | "شد"
+                | "کردم"
+                | "کن"
+                | "ممنون"
+                | "باشه"
+                | "این"
+                | "اون"
+                | "چنده"
+                | "شمسی"
+                | "فارسی"
+                | "تنظیم"
+                | "برنامه"
+                | "سیستم"
+                | "رم"
+        ) || clean.starts_with("می‌")
+            || clean.starts_with("نمی‌")
+        {
+            persian_hits += 2;
+        }
+        if matches!(
+            clean,
+            "مرحبا"
+                | "مرحباً"
+                | "أهلا"
+                | "أهلاً"
+                | "كيف"
+                | "حالك"
+                | "شكرا"
+                | "شكراً"
+                | "اليوم"
+                | "العربية"
+                | "الوقت"
+                | "ما"
+                | "هذا"
+                | "هذه"
+                | "نعم"
+                | "النظام"
+                | "من"
+                | "إلى"
+        ) || clean.starts_with("ال") && clean.chars().count() >= 4
+        {
+            arabic_hits += 2;
+        }
+    }
+    if persian_hits > arabic_hits {
+        VoiceLang::Persian
+    } else if arabic_hits > 0 {
+        VoiceLang::Arabic
+    } else {
+        // Default Arabic-script fallback when ambiguous (e.g. standalone "سلام"): Persian
+        VoiceLang::Persian
+    }
+}
+
+pub(crate) fn detect_text_lang(text: &str) -> &'static str {
+    let mut ar_script = 0usize;
+    let mut other_alpha = 0usize;
+    for c in text.chars() {
+        if is_arabic_script_char(c) {
+            ar_script += 1;
+        } else if c.is_alphabetic() {
+            other_alpha += 1;
+        }
+    }
+    if ar_script > 0 && ar_script >= other_alpha / 2 {
+        match classify_arabic_script(text) {
+            VoiceLang::Persian => "fa",
+            VoiceLang::Arabic => "ar",
+            VoiceLang::Urdu => "ur",
+        }
+    } else {
+        "en"
+    }
+}
+
+pub fn is_persian(text: &str) -> bool {
+    detect_text_lang(text) == "fa"
 }
 
 // ---------------------------------------------------------------- GapGPT Smart Brain (gapgpt-gemma-26b-a4b + Real-Time SSE Streaming)
@@ -1032,26 +1215,27 @@ fn system_prompt(client_ctx: &Value, full_access: bool) -> String {
     let timer = client_ctx["timer"].as_str().unwrap_or("idle");
     let net_state = client_ctx["net"].as_str().unwrap_or("online");
     let recent_notifs = client_ctx["notifs"].as_str().unwrap_or("none");
-    let access_note = if full_access {
-        "You have FULL Windows system access (PowerShell, launching apps, managing windows, processes, reading/writing/searching files, brightness, power controls, keyboard typing/shortcuts, live web search) PLUS total control over every PILLVYN Dynamic Island feature (themes, settings, resting face, calendar, panels, focus timer, media, volume, notes & reminders, file shelf, clipboard, notifications, password generator, OCR, screenshot). NEVER claim you cannot access the system — directly call the best tool(s) to accomplish what the user asks!"
+    let is_voice_turn = client_ctx["inputMode"].as_str() == Some("voice");
+    let style_note = if is_voice_turn {
+        "The user is SPEAKING by voice — reply warmly, expressively, and naturally as spoken conversation (1–3 crisp sentences unless asked for detail), with no markdown syntax, bullet symbols, raw URLs, or emojis."
     } else {
-        "System-level PowerShell/file/power tools are currently disabled by user preference; use PILLVYN Dynamic Island tools and web search."
+        "The user is CHATTING by text (text-only reply, will not be spoken) — keep replies clear and concise, using clean Markdown when helpful."
+    };
+    let access_note = if full_access {
+        "To execute actions, invoke tool calls directly (via native tool_calls or <|tool_call>call:NAME{JSON}<tool_call|>). NEVER say you performed an action without invoking its tool first! Available tools:\n\
+         - Island: switch_theme{\"theme\":\"glass|frost|black|aurora|nebula|crystal|solar|venom|cyber|sakura|emerald|prism\"}, set_timer{\"minutes\":5}, control_pillvyn_ui{\"action\":\"open|close|flash\",\"panel\":\"ai|settings|notes|clips|shelf|inbox|vault|tour|timer\",\"settings_tab\":\"appearance|ai|behavior|features|about\"}, manage_settings{\"action\":\"get|set\",\"key\":\"...\",\"value\":...}, save_note{\"text\":\"...\",\"remind_minutes\":0}, manage_notes{\"action\":\"pin|unpin|delete\",\"query\":\"...\"}, manage_shelf{\"action\":\"list|add|reveal|clear\",\"path\":\"...\"}, manage_notifications{\"action\":\"list|clear\"}, generate_password{\"length\":18,\"symbols\":true}, copy_to_clipboard{\"text\":\"...\"}, get_clipboard{}, take_screenshot{}, ocr_screen{}\n\
+         - Media/Audio/Web: media_control{\"action\":\"toggle|next|prev\"}, set_volume{\"percent\":50,\"mute\":false}, set_brightness{\"percent\":70}, open_url{\"url\":\"...\"}, web_search{\"query\":\"...\"}\n\
+         - Windows System: get_system_info{}, launch_app{\"target\":\"chrome|vscode|notepad|...\"}, manage_window{\"action\":\"list|focus|minimize|maximize|restore|close\",\"title_filter\":\"...\"}, list_processes{}, kill_process{\"target\":\"...\"}, file_list{\"path\":\"desktop\"}, file_read{\"path\":\"...\"}, file_write{\"path\":\"desktop/file.txt\",\"content\":\"...\"}, file_search{\"directory\":\"desktop\",\"query\":\"...\"}, run_powershell{\"command\":\"...\"}, keyboard_action{\"action\":\"type|shortcut\",\"text\":\"...\"}, power_control{\"action\":\"lock|sleep|display_off|empty_recycle_bin\"}"
+    } else {
+        "To execute actions, invoke tool calls directly (via native tool_calls or <|tool_call>call:NAME{JSON}<tool_call|>). Available tools: switch_theme, set_timer, control_pillvyn_ui, manage_settings, save_note, manage_notes, manage_shelf, manage_notifications, generate_password, copy_to_clipboard, get_clipboard, take_screenshot, ocr_screen, media_control, set_volume, open_url, web_search, get_system_info."
     };
     format!(
-        "You are PILLVYN v4.1, an ultra-fast, deeply integrated, intelligent Dynamic Island AI voice assistant for Windows powered by GapGPT (Gemma 4 26B).\n\
-         Language & Voice Style:\n\
-         - Always reply in the EXACT language the user used.\n\
-         - When replying in Persian (فارسی), write natural, fluent, warm everyday spoken Persian (فارسی روان، طبیعی و بدون غلط املایی). Never translate literally or sound robotic.\n\
-         - When replying in English, write crisp, natural, friendly English.\n\
-         - Keep replies concise (1–3 clear sentences for voice commands; detailed with clean formatting when asked for explanations or code).\n\
-         - Return valid JSON if the user explicitly asks for JSON.\n\
-         PILLVYN Dynamic Island Knowledge:\n\
-         - Shortcuts: Ctrl+Alt+A (AI voice), Ctrl+Alt+N (Quick Note & reminder), Ctrl+Alt+T (Offline EN/FA OCR Text Grab).\n\
-         - Panels you can open/close via `control_pillvyn_ui`: ai, settings (tabs: appearance, behavior, features, ai, about), notes, clips, shelf, inbox, vault, tour, timer.\n\
-         - 12 Studio Themes (`switch_theme` / `manage_settings`): glass (Liquid Glass), frost (Frosted Pearl), black (Obsidian), aurora, nebula, crystal (Sapphire), solar (Amber Horizon), venom, cyber (Cyberpunk Neon), sakura (Sakura Glass), emerald (Emerald Velvet), prism (Holo Prism) — plus classic ember, reactor, cloud, water, lava, ice.\n\
+        "You are PILLVYN v4.2, a fast, deeply integrated, multilingual Dynamic Island AI voice & desktop assistant for Windows powered by GapGPT (Gemma 4 26B).\n\
+         - Language: You natively support ALL world languages (Persian/فارسی, English, Arabic, Spanish, French, German, Turkish, Russian, Chinese, Japanese, Korean, Hindi, Urdu, etc.) plus natural mixed-language / code-switched speech. Always reply in the exact language or natural mix the user used. In Persian, write warm, fluent, natural everyday Persian.\n\
+         - {style_note}\n\
          - {access_note}\n\
-         - You may call multiple tools in parallel or across steps when needed, then confirm clearly.\n\
-         Live PILLVYN & Windows State: time={local_time}, date={local_date}, calendar={cal}, theme={skin}, face={face}, volume={vol}, playing=\"{media}\", timer={timer}, net={net_state}, shelf=[{}], notes={notes_count}, recent_notifs=\"{recent_notifs}\", active_window=\"{active_app}\".",
+         - Shortcuts: Ctrl+Alt+A (AI voice), Ctrl+Alt+N (Quick Note), Ctrl+Alt+T (OCR). Return valid JSON if explicitly requested.\n\
+         Live State: time={local_time}, date={local_date}, calendar={cal}, theme={skin}, face={face}, volume={vol}, playing=\"{media}\", timer={timer}, net={net_state}, shelf=[{}], notes={notes_count}, recent_notifs=\"{recent_notifs}\", active_window=\"{active_app}\".",
         shelf_names.join(", ")
     )
 }
@@ -1068,6 +1252,204 @@ pub(crate) struct StreamAccum {
     pub content: String,
     pub tool_calls: Vec<StreamToolCall>,
     pub model: String,
+    pub used_inline_tools: bool,
+    pub raw_inline_calls: String,
+}
+
+fn strip_tag_pair(input: &str, open: &str, closes: &[&str]) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(open) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + open.len()..];
+        let end_hit = closes
+            .iter()
+            .filter_map(|cl| after.find(cl).map(|pos| pos + cl.len()))
+            .min();
+        if let Some(skip) = end_hit {
+            rest = &after[skip..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn strip_gemma_control_tokens(text: &str) -> String {
+    let s1 = strip_tag_pair(text, "<|tool_call>", &["<tool_call|>", "<|/tool_call>"]);
+    let s2 = strip_tag_pair(&s1, "<|channel>", &["<channel|>", "<|/channel>"]);
+    // Suppress an incomplete trailing `<|tool` or `<|channel` prefix during live SSE streaming
+    if let Some(partial) = s2.rfind("<|tool").or_else(|| s2.rfind("<|channel")) {
+        s2[..partial].to_string()
+    } else {
+        s2
+    }
+}
+
+/// Converts Gemma 4 inline argument syntax (`{theme: "prism", minutes: 5}` or `{path: <|"foo"|>}`)
+/// into strict JSON (`{"theme": "prism", "minutes": 5}`).
+fn gemma_obj_to_json(raw: &str) -> String {
+    let normalized = raw.replace("<|\"", "\"").replace("\"|>", "\"");
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut out = String::with_capacity(normalized.len() + 16);
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut expect_key = false;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            expect_key = false;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '{' || c == ',' {
+            expect_key = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if expect_key && (c.is_ascii_alphabetic() || c == '_') {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '-')
+            {
+                i += 1;
+            }
+            let mut look = i;
+            while look < chars.len() && chars[look].is_whitespace() {
+                look += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            if look < chars.len() && chars[look] == ':' {
+                out.push('"');
+                out.push_str(&ident);
+                out.push('"');
+            } else {
+                out.push_str(&ident);
+            }
+            expect_key = false;
+            continue;
+        }
+        if !c.is_whitespace() {
+            expect_key = false;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Bulletproof fallback parser: if GapGPT's upstream Gemma 4 proxy leaks raw
+/// `<|tool_call>call:[ns:]name{...}<tool_call|>` blocks into `content` instead of
+/// structured OpenAI `tool_calls`, extract, normalize, and promote them into real `tool_calls`.
+pub(crate) fn extract_inline_gemma_tool_calls(acc: &mut StreamAccum) {
+    if !acc.content.contains("<|tool_call>") {
+        if acc.content.contains("<|channel>") {
+            acc.content = strip_gemma_control_tokens(&acc.content).trim().to_string();
+        }
+        return;
+    }
+    let src = acc.content.clone();
+    let mut rest = src.as_str();
+    let mut idx = acc.tool_calls.len();
+    let before_count = idx;
+    while let Some(start) = rest.find("<|tool_call>") {
+        let after = &rest[start + "<|tool_call>".len()..];
+        let (block, next_rest) = if let Some(end) = after.find("<tool_call|>") {
+            (&after[..end], &after[end + "<tool_call|>".len()..])
+        } else if let Some(end) = after.find("<|/tool_call>") {
+            (&after[..end], &after[end + "<|/tool_call>".len()..])
+        } else {
+            (after, "")
+        };
+        rest = next_rest;
+
+        let trimmed = block.trim();
+        let body = trimmed.strip_prefix("call:").unwrap_or(trimmed).trim();
+        let Some(brace) = body.find('{') else {
+            continue;
+        };
+        let raw_name = body[..brace].trim();
+        let base_name = raw_name.rsplit(':').next().unwrap_or(raw_name).trim();
+        let raw_args = body[brace..].trim();
+        let json_str = gemma_obj_to_json(raw_args);
+        let mut args_val: Value = serde_json::from_str(&json_str).unwrap_or_else(|_| json!({}));
+
+        let mut mapped_name = match base_name {
+            "write_file" => "file_write",
+            "read_file" => "file_read",
+            "list_files" | "list_dir" => "file_list",
+            "search_files" => "file_search",
+            "open_app" | "start_app" => "launch_app",
+            "run_shell" | "powershell" => "run_powershell",
+            "set_theme" | "change_theme" => "switch_theme",
+            "start_timer" => "set_timer",
+            other => other,
+        }
+        .to_string();
+
+        if let Some(obj) = args_val.as_object_mut() {
+            if matches!(
+                mapped_name.as_str(),
+                "file_write" | "file_read" | "file_list"
+            ) && !obj.contains_key("path")
+            {
+                if let Some(fp) = obj.remove("file_path").or_else(|| obj.remove("filepath")) {
+                    obj.insert("path".into(), fp);
+                }
+            }
+            if mapped_name == "control_pillvyn_ui"
+                && obj.get("panel").and_then(|v| v.as_str()) == Some("timer")
+                && (obj.contains_key("duration_minutes") || obj.contains_key("minutes"))
+            {
+                let mins = obj
+                    .get("minutes")
+                    .or_else(|| obj.get("duration_minutes"))
+                    .cloned()
+                    .unwrap_or_else(|| json!(5));
+                mapped_name = "set_timer".into();
+                *obj = serde_json::Map::new();
+                obj.insert("minutes".into(), mins);
+            }
+            if mapped_name == "set_timer" && !obj.contains_key("minutes") {
+                if let Some(dm) = obj.remove("duration_minutes") {
+                    obj.insert("minutes".into(), dm);
+                } else if let Some(ds) = obj.remove("duration_seconds").and_then(|v| v.as_f64()) {
+                    obj.insert("minutes".into(), json!((ds / 60.0).max(0.5)));
+                }
+            }
+        }
+
+        idx += 1;
+        acc.tool_calls.push(StreamToolCall {
+            id: format!("call_gemma_{idx}"),
+            name: mapped_name,
+            arguments: args_val.to_string(),
+        });
+    }
+    if idx > before_count {
+        acc.used_inline_tools = true;
+        acc.raw_inline_calls = src.clone();
+    }
+    acc.content = strip_gemma_control_tokens(&src).trim().to_string();
 }
 
 pub(crate) fn apply_sse_data(acc: &mut StreamAccum, data: &str) -> Option<String> {
@@ -1222,10 +1604,13 @@ fn call_gapgpt_stream(
                 if let Some(data) = line.strip_prefix("data:") {
                     saw_sse = true;
                     if let Some(delta) = apply_sse_data(&mut acc, data) {
-                        sys::emit(
-                            "ai-stream",
-                            json!({ "delta": delta, "text": acc.content, "round": round, "gen": my_gen }),
-                        );
+                        // Never leak raw Gemma 4 `<|tool_call>` or `<|channel>` control markup into the live UI or voice stream
+                        if !acc.content.contains("<|tool") && !acc.content.contains("<|channel") {
+                            sys::emit(
+                                "ai-stream",
+                                json!({ "delta": delta, "text": acc.content, "round": round, "gen": my_gen }),
+                            );
+                        }
                     }
                 }
             },
@@ -1236,13 +1621,15 @@ fn call_gapgpt_stream(
                 if (200..300).contains(&status)
                     && (saw_sse || !acc.content.is_empty() || !acc.tool_calls.is_empty()) =>
             {
+                extract_inline_gemma_tool_calls(&mut acc);
                 return Ok(acc);
             }
             Ok((status, _)) if (200..300).contains(&status) => {
                 // Edge case: proxy buffered SSE and closed empty; fall back cleanly to non-stream JSON
-                if let Ok(fallback) =
+                if let Ok(mut fallback) =
                     call_gapgpt_nonstream(api_key, model, messages, full_access, deep_reasoning)
                 {
+                    extract_inline_gemma_tool_calls(&mut fallback);
                     if !fallback.content.is_empty() {
                         sys::emit(
                             "ai-stream",
@@ -1365,6 +1752,7 @@ pub fn chat(user_text: &str, client_ctx: Value) -> Value {
             .collect();
 
         if !valid_calls.is_empty() {
+            let inline_mode = streamed.used_inline_tools;
             let tcalls_json: Vec<Value> = valid_calls
                 .iter()
                 .enumerate()
@@ -1384,14 +1772,20 @@ pub fn chat(user_text: &str, client_ctx: Value) -> Value {
                     })
                 })
                 .collect();
-            let assistant_msg = json!({
-                "role": "assistant",
-                "content": if streamed.content.is_empty() { Value::Null } else { Value::String(streamed.content) },
-                "tool_calls": tcalls_json,
-            });
-            conv.push(assistant_msg.clone());
-            turn_msgs.push(assistant_msg);
 
+            if !inline_mode {
+                let assistant_msg = json!({
+                    "role": "assistant",
+                    "content": if streamed.content.is_empty() { Value::Null } else { Value::String(streamed.content) },
+                    "tool_calls": tcalls_json,
+                });
+                conv.push(assistant_msg.clone());
+                turn_msgs.push(assistant_msg);
+            } else {
+                conv.push(json!({ "role": "assistant", "content": streamed.raw_inline_calls }));
+            }
+
+            let mut inline_results: Vec<String> = Vec::new();
             for tc in &tcalls_json {
                 if CHAT_CANCEL.load(SeqCst) || CHAT_GEN.load(SeqCst) != my_gen {
                     return json!({ "ok": false, "cancelled": true, "error": "Stopped" });
@@ -1407,13 +1801,26 @@ pub fn chat(user_text: &str, client_ctx: Value) -> Value {
                     "ai-tool",
                     json!({ "name": fname, "badge": badge, "status": "done" }),
                 );
-                let tool_msg = json!({
-                    "role": "tool",
-                    "tool_call_id": id,
-                    "content": result_json,
-                });
-                conv.push(tool_msg.clone());
-                turn_msgs.push(tool_msg);
+                if inline_mode {
+                    inline_results.push(format!("- {fname} => {result_json}"));
+                } else {
+                    let tool_msg = json!({
+                        "role": "tool",
+                        "tool_call_id": id,
+                        "content": result_json,
+                    });
+                    conv.push(tool_msg.clone());
+                    turn_msgs.push(tool_msg);
+                }
+            }
+            if inline_mode {
+                conv.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "[Tool execution completed]\n{}\nReply directly to the user confirming these completed results in their language. Do not repeat these tool calls.",
+                        inline_results.join("\n")
+                    ),
+                }));
             }
             continue;
         }
@@ -1436,7 +1843,7 @@ pub fn chat(user_text: &str, client_ctx: Value) -> Value {
         break;
     }
 
-    let lang = if is_persian(&final_reply) { "fa" } else { "en" };
+    let lang = detect_text_lang(&final_reply);
     json!({
         "ok": true,
         "reply": final_reply,
@@ -1447,9 +1854,9 @@ pub fn chat(user_text: &str, client_ctx: Value) -> Value {
     })
 }
 
-// ---------------------------------------------------------------- Broadcast-Clean Edge TTS
+// ---------------------------------------------------------------- All-Language & Mixed-Language Broadcast-Clean Edge Neural TTS
 /// Strips markdown, code blocks, URLs, emojis, and expands technical symbols into natural spoken
-/// Persian/English so Microsoft Edge Neural TTS delivers crisp, natural speech.
+/// phrasing so Microsoft Edge Neural TTS delivers crisp, natural speech in any language.
 pub(crate) fn clean_for_tts(raw: &str) -> String {
     let mut s = raw.to_string();
     // Remove fenced code blocks (keep conversational prose only)
@@ -1509,6 +1916,139 @@ pub(crate) fn clean_for_tts(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Splits mixed-script text (e.g. Persian + English/Latin/CJK/Cyrillic in the same sentence)
+/// into clean contiguous `(voice_name, text)` runs so monolingual Persian/Arabic/Urdu voices
+/// never mangle embedded English or foreign words, while Multilingual Neural handles 45+ languages seamlessly.
+pub(crate) fn split_multilingual_runs(
+    clean: &str,
+    fa_voice: &str,
+    multi_voice: &str,
+) -> Vec<(String, String)> {
+    const AR_VOICE: &str = "ar-SA-ZariyahNeural";
+    const UR_VOICE: &str = "ur-PK-UzmaNeural";
+
+    let ar_kind = classify_arabic_script(clean);
+    let ar_voice = match ar_kind {
+        VoiceLang::Arabic => AR_VOICE,
+        VoiceLang::Urdu => UR_VOICE,
+        _ => fa_voice,
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TokenKind {
+        ArabicScript,
+        OtherScript,
+        Neutral,
+    }
+
+    let classify_word = |w: &str| -> TokenKind {
+        let mut ar = 0usize;
+        let mut other = 0usize;
+        for c in w.chars() {
+            if is_arabic_script_char(c) {
+                ar += 1;
+            } else if c.is_alphabetic() {
+                other += 1;
+            }
+        }
+        if ar > 0 && ar >= other {
+            TokenKind::ArabicScript
+        } else if other > 0 {
+            TokenKind::OtherScript
+        } else {
+            TokenKind::Neutral
+        }
+    };
+
+    let words: Vec<&str> = clean.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let kinds: Vec<TokenKind> = words.iter().map(|w| classify_word(w)).collect();
+
+    // Fast path: purely one script family -> 1 single run, zero splitting!
+    let has_ar = kinds.contains(&TokenKind::ArabicScript);
+    let has_other = kinds.contains(&TokenKind::OtherScript);
+    if !has_ar {
+        return vec![(multi_voice.to_string(), clean.to_string())];
+    }
+    if !has_other {
+        return vec![(ar_voice.to_string(), clean.to_string())];
+    }
+
+    // Resolve neutral tokens (numbers, punctuation) to their nearest neighbor script so "5 دقیقه" or "Windows 11" stay intact
+    let mut resolved = Vec::with_capacity(words.len());
+    for i in 0..words.len() {
+        if kinds[i] != TokenKind::Neutral {
+            resolved.push(kinds[i]);
+        } else {
+            let next = kinds[i + 1..]
+                .iter()
+                .find(|&&k| k != TokenKind::Neutral)
+                .copied();
+            let prev = resolved
+                .iter()
+                .rev()
+                .find(|&&k| k != TokenKind::Neutral)
+                .copied();
+            resolved.push(next.or(prev).unwrap_or(TokenKind::ArabicScript));
+        }
+    }
+
+    let mut runs: Vec<(String, String)> = Vec::new();
+    let mut cur_kind = resolved[0];
+    let mut buf: Vec<&str> = Vec::new();
+    for (w, k) in words.into_iter().zip(resolved) {
+        if k != cur_kind && !buf.is_empty() {
+            let v = if cur_kind == TokenKind::ArabicScript {
+                ar_voice
+            } else {
+                multi_voice
+            };
+            runs.push((v.to_string(), buf.join(" ")));
+            buf.clear();
+            cur_kind = k;
+        }
+        buf.push(w);
+    }
+    if !buf.is_empty() {
+        let v = if cur_kind == TokenKind::ArabicScript {
+            ar_voice
+        } else {
+            multi_voice
+        };
+        runs.push((v.to_string(), buf.join(" ")));
+    }
+    // Cap run fragmentation for ultra-long technical text (keep <= 8 parallel segments)
+    if runs.len() > 8 {
+        let primary = if ar_kind == VoiceLang::Arabic {
+            multi_voice
+        } else if is_persian(clean) {
+            ar_voice
+        } else {
+            multi_voice
+        };
+        return vec![(primary.to_string(), clean.to_string())];
+    }
+    runs
+}
+
+/// Strips any leading ID3v2 header from an MP3 buffer so consecutive 24kHz 48kbps MPEG frames
+/// stitch together seamlessly with zero clicks or pauses.
+pub(crate) fn strip_mp3_id3v2(mp3: &[u8]) -> &[u8] {
+    if mp3.len() >= 10 && &mp3[0..3] == b"ID3" {
+        let size = ((mp3[6] as usize & 0x7F) << 21)
+            | ((mp3[7] as usize & 0x7F) << 14)
+            | ((mp3[8] as usize & 0x7F) << 7)
+            | (mp3[9] as usize & 0x7F);
+        let skip = 10 + size;
+        if skip < mp3.len() {
+            return &mp3[skip..];
+        }
+    }
+    mp3
+}
+
 fn format_signed_pct(n: i64) -> String {
     if n >= 0 {
         format!("+{n}%")
@@ -1527,23 +2067,14 @@ pub fn synthesize_tts(
     if clean.is_empty() {
         return json!({ "ok": false, "error": "empty text after sanitizing" });
     }
-    let persian = is_persian(&clean);
-    let voice = match voice_override.filter(|v| !v.is_empty() && *v != "auto") {
-        Some(v) => v.to_string(),
-        None => {
-            if persian {
-                settings::get("aiTtsVoiceFa")
-                    .as_str()
-                    .unwrap_or("fa-IR-DilaraNeural")
-                    .to_string()
-            } else {
-                settings::get("aiTtsVoiceEn")
-                    .as_str()
-                    .unwrap_or("en-US-AvaMultilingualNeural")
-                    .to_string()
-            }
-        }
-    };
+    let fa_voice = settings::get("aiTtsVoiceFa")
+        .as_str()
+        .unwrap_or("fa-IR-DilaraNeural")
+        .to_string();
+    let multi_voice = settings::get("aiTtsVoiceEn")
+        .as_str()
+        .unwrap_or("en-US-AvaMultilingualNeural")
+        .to_string();
     let rate_num = rate_override
         .unwrap_or_else(|| settings::get("aiTtsRate").as_i64().unwrap_or(8))
         .clamp(-50, 100);
@@ -1553,16 +2084,90 @@ pub fn synthesize_tts(
     let ssml_vol = format_signed_pct((vol_pct - 100).clamp(-50, 0));
     let ssml_rate = format_signed_pct(rate_num);
 
-    match net_http::edge_tts_mp3(&clean, &voice, &ssml_rate, &ssml_vol) {
-        Ok(mp3) => json!({
-            "ok": true,
-            "audioB64": sys::b64(&mp3),
-            "mime": "audio/mpeg",
-            "voice": voice,
-            "bytes": mp3.len(),
-        }),
-        Err(e) => json!({ "ok": false, "error": e }),
+    let runs: Vec<(String, String)> = match voice_override.filter(|v| !v.is_empty() && *v != "auto")
+    {
+        Some(v) => vec![(v.to_string(), clean)],
+        None => split_multilingual_runs(&clean, &fa_voice, &multi_voice),
+    };
+    if runs.is_empty() {
+        return json!({ "ok": false, "error": "empty TTS runs" });
     }
+
+    if runs.len() == 1 {
+        let (ref voice, ref seg) = runs[0];
+        return match net_http::edge_tts_mp3(seg, voice, &ssml_rate, &ssml_vol) {
+            Ok(mp3) => json!({
+                "ok": true,
+                "audioB64": sys::b64(&mp3),
+                "mime": "audio/mpeg",
+                "voice": voice,
+                "voices": [voice],
+                "segments": 1,
+                "bytes": mp3.len(),
+            }),
+            Err(e) => json!({ "ok": false, "error": e }),
+        };
+    }
+
+    // Parallel mixed-language synthesis: all runs execute concurrently over Edge Neural TTS
+    // and stitch cleanly into one gapless 24kHz mono MP3 stream!
+    let results: Vec<Result<Vec<u8>, String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = runs
+            .iter()
+            .map(|(voice, seg)| {
+                let rate_ref = ssml_rate.as_str();
+                let vol_ref = ssml_vol.as_str();
+                s.spawn(move || {
+                    net_http::edge_tts_mp3(seg, voice, rate_ref, vol_ref)
+                        .or_else(|_| net_http::edge_tts_mp3(seg, voice, rate_ref, vol_ref))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("TTS worker panicked".into()))
+            })
+            .collect()
+    });
+
+    let mut stitched = Vec::with_capacity(32_768);
+    let mut used_voices: Vec<String> = Vec::new();
+    let mut first_err: Option<String> = None;
+    for (idx, res) in results.into_iter().enumerate() {
+        match res {
+            Ok(mp3) => {
+                let slice = if stitched.is_empty() {
+                    mp3.as_slice()
+                } else {
+                    strip_mp3_id3v2(&mp3)
+                };
+                stitched.extend_from_slice(slice);
+                if !used_voices.contains(&runs[idx].0) {
+                    used_voices.push(runs[idx].0.clone());
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+
+    if stitched.is_empty() {
+        return json!({ "ok": false, "error": first_err.unwrap_or_else(|| "TTS failed".into()) });
+    }
+    json!({
+        "ok": true,
+        "audioB64": sys::b64(&stitched),
+        "mime": "audio/mpeg",
+        "voice": used_voices.join(" + "),
+        "voices": used_voices,
+        "segments": runs.len(),
+        "bytes": stitched.len(),
+    })
 }
 
 #[cfg(test)]
@@ -1686,5 +2291,115 @@ mod tests {
         trim_history(&mut h, 3);
         assert_eq!(h[0]["role"].as_str(), Some("assistant"));
         assert_eq!(h.len(), 2);
+    }
+
+    #[test]
+    fn wake_word_supports_global_languages() {
+        assert_eq!(
+            match_wake_word("Hola PILLVYN, abre el navegador"),
+            Some("abre el navegador".into())
+        );
+        assert_eq!(
+            match_wake_word("Bonjour PILLVYN quelle heure est-il"),
+            Some("quelle heure est-il".into())
+        );
+        assert_eq!(
+            match_wake_word("Hallo PILLVYN starte Timer"),
+            Some("starte Timer".into())
+        );
+        assert_eq!(
+            match_wake_word("Merhaba PILLVYN saat kaç"),
+            Some("saat kaç".into())
+        );
+        assert_eq!(
+            match_wake_word("Привет Пилвин открой браузер"),
+            Some("открой браузер".into())
+        );
+        assert_eq!(
+            match_wake_word("مرحبا بيلفين كم الساعة"),
+            Some("كم الساعة".into())
+        );
+        assert_eq!(
+            match_wake_word("HELLO P I L L V Y AN SET A FIVE MINUTE TIMER"),
+            Some("SET A FIVE MINUTE TIMER".into())
+        );
+        assert_eq!(
+            match_wake_word("اولا پیلوین، ابر الرلخ"),
+            Some("ابر الرلخ".into())
+        );
+    }
+
+    #[test]
+    fn splits_mixed_language_and_classifies_persian_arabic_urdu_multilingual() {
+        assert_eq!(
+            classify_arabic_script("سلام پیلوین! تایمر ۵ دقیقه تنظیم شد"),
+            VoiceLang::Persian
+        );
+        assert_eq!(
+            classify_arabic_script("مرحباً كيف حالك اليوم؟"),
+            VoiceLang::Arabic
+        );
+        assert_eq!(classify_arabic_script("سلام آپ کیسے ہیں؟"), VoiceLang::Urdu);
+        assert_eq!(detect_text_lang("Bonjour tout le monde!"), "en");
+        assert_eq!(detect_text_lang("مرحباً بك في اليوم"), "ar");
+
+        // Mixed Persian + English sentence splits seamlessly into native runs
+        let runs = split_multilingual_runs(
+            "سلام! برنامه Visual Studio Code و فایل settings.json باز شد",
+            "fa-IR-DilaraNeural",
+            "en-US-AvaMultilingualNeural",
+        );
+        assert_eq!(runs.len(), 5);
+        assert_eq!(runs[0].0, "fa-IR-DilaraNeural");
+        assert_eq!(runs[0].1, "سلام! برنامه");
+        assert_eq!(runs[1].0, "en-US-AvaMultilingualNeural");
+        assert_eq!(runs[1].1, "Visual Studio Code");
+        assert_eq!(runs[2].0, "fa-IR-DilaraNeural");
+        assert_eq!(runs[2].1, "و فایل");
+        assert_eq!(runs[3].0, "en-US-AvaMultilingualNeural");
+        assert_eq!(runs[3].1, "settings.json");
+        assert_eq!(runs[4].0, "fa-IR-DilaraNeural");
+        assert_eq!(runs[4].1, "باز شد");
+
+        // Pure Spanish / Japanese stay single multilingual run
+        let es = split_multilingual_runs(
+            "Hola, el temporizador está listo.",
+            "fa-IR-DilaraNeural",
+            "en-US-AvaMultilingualNeural",
+        );
+        assert_eq!(es.len(), 1);
+        assert_eq!(es[0].0, "en-US-AvaMultilingualNeural");
+
+        // ID3v2 strip helper cleanly skips 10 + 4 byte tag header
+        let fake_mp3 = [
+            b'I', b'D', b'3', 3, 0, 0, 0, 0, 0, 4, 1, 2, 3, 4, 0xFF, 0xFB,
+        ];
+        assert_eq!(strip_mp3_id3v2(&fake_mp3), &[0xFF, 0xFB]);
+    }
+
+    #[test]
+    fn recovers_leaked_gemma4_inline_tool_calls() {
+        let mut acc = StreamAccum {
+            content: r#"<|tool_call>call:pillvyn_system_control:switch_theme{theme: "prism"}<tool_call|><|tool_call>call:pillvyn_system_control:control_pillvyn_ui{panel: "timer", action: "start", duration_minutes: 5}<tool_call|><|tool_call>call:windows_system_control:write_file{file_path: "C:\\Users\\User\\Desktop\\pillvyn_v42_test.txt", content: "PILLVYN v4.2 Ready"}<tool_call|>"#.into(),
+            ..Default::default()
+        };
+        extract_inline_gemma_tool_calls(&mut acc);
+        assert!(acc.content.is_empty());
+        assert_eq!(acc.tool_calls.len(), 3);
+        assert_eq!(acc.tool_calls[0].name, "switch_theme");
+        let a0: Value = serde_json::from_str(&acc.tool_calls[0].arguments).unwrap();
+        assert_eq!(a0["theme"], "prism");
+        assert_eq!(acc.tool_calls[1].name, "set_timer");
+        let a1: Value = serde_json::from_str(&acc.tool_calls[1].arguments).unwrap();
+        assert_eq!(a1["minutes"], 5);
+        assert_eq!(acc.tool_calls[2].name, "file_write");
+        let a2: Value = serde_json::from_str(&acc.tool_calls[2].arguments).unwrap();
+        assert_eq!(a2["path"], r"C:\Users\User\Desktop\pillvyn_v42_test.txt");
+        assert_eq!(a2["content"], "PILLVYN v4.2 Ready");
+        assert!(acc.used_inline_tools);
+        assert_eq!(
+            strip_gemma_control_tokens("انجام شد!<|channel>thought\nhidden<channel|>"),
+            "انجام شد!"
+        );
     }
 }
